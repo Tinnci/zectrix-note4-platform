@@ -1,10 +1,18 @@
 #!/usr/bin/env python3
 # /// script
-# dependencies = ["pillow>=10.0,<12", "numpy>=1.26,<3"]
+# dependencies = ["pillow>=10.0,<12", "numpy>=1.26,<3", "freetype-py>=2.4,<3"]
 # ///
 """Prototype native multi-size (16/20/24px) 1bpp + 2bpp (4-gray) CJK font pack
 generator (.n4fp) and Flash footprint benchmarker for Zectrix Note4 (ESP32-S3,
 400x300 SSD2683 E-ink).
+
+Implements the low-resolution monochrome E-Ink CJK rendering model:
+  1. FreeType af_cjk auto-hinting + 3-tier Nyquist routing:
+     - 16px (Small, near Nyquist collapse boundary): crisp 1bpp via
+       FT_LOAD_TARGET_MONO | FT_LOAD_FORCE_AUTOHINT (drop-out control, zero fog).
+     - 20px (Medium) & 24px (Large) 2bpp: FT_LOAD_FORCE_AUTOHINT (af_cjk grid-fit).
+  2. Inverse-Scattering Deadzone Gamma (Gamma_{gamma,tau}) + CIE L* 2bpp
+     quantization against 4 L*-spaced SSD2683 steady-state reflectances.
 
 Usage:
     uv run tools/prototype-cjk-font-pack.py \
@@ -16,6 +24,8 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import ctypes
+import ctypes.util
 import dataclasses
 import math
 import os
@@ -27,6 +37,209 @@ from typing import Iterable, Sequence
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
+
+try:
+    import freetype  # type: ignore[import-untyped]
+
+    HAS_FREETYPE_PY = True
+except Exception:
+    freetype = None  # type: ignore[assignment]
+    HAS_FREETYPE_PY = False
+
+FT_LOAD_NO_HINTING = 0x2
+FT_LOAD_RENDER = 0x4
+FT_LOAD_FORCE_AUTOHINT = 0x20
+FT_LOAD_TARGET_MONO = (2 & 15) << 16  # FT_RENDER_MODE_MONO == 2
+
+
+class _FT_Vector(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+
+class _FT_BBox(ctypes.Structure):
+    _fields_ = [
+        ("xMin", ctypes.c_long),
+        ("yMin", ctypes.c_long),
+        ("xMax", ctypes.c_long),
+        ("yMax", ctypes.c_long),
+    ]
+
+
+class _FT_Generic(ctypes.Structure):
+    _fields_ = [("data", ctypes.c_void_p), ("finalizer", ctypes.c_void_p)]
+
+
+class _FT_Glyph_Metrics(ctypes.Structure):
+    _fields_ = [
+        ("width", ctypes.c_long),
+        ("height", ctypes.c_long),
+        ("horiBearingX", ctypes.c_long),
+        ("horiBearingY", ctypes.c_long),
+        ("horiAdvance", ctypes.c_long),
+        ("vertBearingX", ctypes.c_long),
+        ("vertBearingY", ctypes.c_long),
+        ("vertAdvance", ctypes.c_long),
+    ]
+
+
+class _FT_Bitmap(ctypes.Structure):
+    _fields_ = [
+        ("rows", ctypes.c_int),
+        ("width", ctypes.c_int),
+        ("pitch", ctypes.c_int),
+        ("buffer", ctypes.POINTER(ctypes.c_ubyte)),
+        ("num_grays", ctypes.c_short),
+        ("pixel_mode", ctypes.c_ubyte),
+        ("palette_mode", ctypes.c_char),
+        ("palette", ctypes.c_void_p),
+    ]
+
+
+class _FT_GlyphSlotRec(ctypes.Structure):
+    _fields_ = [
+        ("library", ctypes.c_void_p),
+        ("face", ctypes.c_void_p),
+        ("next", ctypes.c_void_p),
+        ("glyph_index", ctypes.c_uint),
+        ("generic", _FT_Generic),
+        ("metrics", _FT_Glyph_Metrics),
+        ("linearHoriAdvance", ctypes.c_long),
+        ("linearVertAdvance", ctypes.c_long),
+        ("advance", _FT_Vector),
+        ("format", ctypes.c_uint),
+        ("bitmap", _FT_Bitmap),
+        ("bitmap_left", ctypes.c_int),
+        ("bitmap_top", ctypes.c_int),
+    ]
+
+
+class _FT_FaceRec(ctypes.Structure):
+    _fields_ = [
+        ("num_faces", ctypes.c_long),
+        ("face_index", ctypes.c_long),
+        ("face_flags", ctypes.c_long),
+        ("style_flags", ctypes.c_long),
+        ("num_glyphs", ctypes.c_long),
+        ("family_name", ctypes.c_char_p),
+        ("style_name", ctypes.c_char_p),
+        ("num_fixed_sizes", ctypes.c_int),
+        ("available_sizes", ctypes.c_void_p),
+        ("num_charmaps", ctypes.c_int),
+        ("charmaps", ctypes.c_void_p),
+        ("generic", _FT_Generic),
+        ("bbox", _FT_BBox),
+        ("units_per_EM", ctypes.c_ushort),
+        ("ascender", ctypes.c_short),
+        ("descender", ctypes.c_short),
+        ("height", ctypes.c_short),
+        ("max_advance_width", ctypes.c_short),
+        ("max_advance_height", ctypes.c_short),
+        ("underline_position", ctypes.c_short),
+        ("underline_thickness", ctypes.c_short),
+        ("glyph", ctypes.POINTER(_FT_GlyphSlotRec)),
+    ]
+
+
+class _CtypesBitmapView:
+    def __init__(self, bm: _FT_Bitmap):
+        self.rows = int(bm.rows)
+        self.width = int(bm.width)
+        self.pitch = int(bm.pitch)
+        if self.rows > 0 and self.width > 0 and bm.buffer:
+            nbytes = self.rows * abs(self.pitch)
+            self.buffer = ctypes.string_at(bm.buffer, nbytes)
+        else:
+            self.buffer = b""
+
+
+class _CtypesGlyphView:
+    def __init__(self, slot: _FT_GlyphSlotRec):
+        self.advance = slot.advance
+        self.bitmap_left = int(slot.bitmap_left)
+        self.bitmap_top = int(slot.bitmap_top)
+        self.bitmap = _CtypesBitmapView(slot.bitmap)
+
+
+class _CtypesFreeTypeFace:
+    """Minimal ctypes FreeType2 wrapper used when freetype-py fails to import
+    (e.g. system freetype.dll built without optional FTC_* cache symbols)."""
+
+    _lib: ctypes.CDLL | None = None
+    _library_handle: ctypes.c_void_p | None = None
+
+    @classmethod
+    def _ensure_lib(cls) -> tuple[ctypes.CDLL, ctypes.c_void_p]:
+        if cls._lib is not None and cls._library_handle is not None:
+            return cls._lib, cls._library_handle
+        lib_path = ctypes.util.find_library("freetype")
+        if not lib_path:
+            raise OSError("libfreetype shared library not found")
+        lib = ctypes.CDLL(lib_path)
+        lib.FT_Init_FreeType.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+        lib.FT_Init_FreeType.restype = ctypes.c_int
+        lib.FT_New_Face.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_char_p,
+            ctypes.c_long,
+            ctypes.POINTER(ctypes.POINTER(_FT_FaceRec)),
+        ]
+        lib.FT_New_Face.restype = ctypes.c_int
+        lib.FT_Set_Pixel_Sizes.argtypes = [
+            ctypes.POINTER(_FT_FaceRec),
+            ctypes.c_uint,
+            ctypes.c_uint,
+        ]
+        lib.FT_Set_Pixel_Sizes.restype = ctypes.c_int
+        lib.FT_Load_Char.argtypes = [
+            ctypes.POINTER(_FT_FaceRec),
+            ctypes.c_ulong,
+            ctypes.c_int32,
+        ]
+        lib.FT_Load_Char.restype = ctypes.c_int
+        lib.FT_Done_Face.argtypes = [ctypes.POINTER(_FT_FaceRec)]
+        lib.FT_Done_Face.restype = ctypes.c_int
+        handle = ctypes.c_void_p()
+        err = lib.FT_Init_FreeType(ctypes.byref(handle))
+        if err != 0:
+            raise RuntimeError(f"FT_Init_FreeType failed with error {err}")
+        cls._lib = lib
+        cls._library_handle = handle
+        return lib, handle
+
+    def __init__(self, font_path: str):
+        lib, handle = self._ensure_lib()
+        self._lib_ref = lib
+        self._face = ctypes.POINTER(_FT_FaceRec)()
+        err = lib.FT_New_Face(handle, os.fsencode(font_path), 0, ctypes.byref(self._face))
+        if err != 0:
+            raise RuntimeError(f"FT_New_Face({font_path}) failed with error {err}")
+
+    def set_pixel_sizes(self, width: int, height: int) -> None:
+        err = self._lib_ref.FT_Set_Pixel_Sizes(self._face, width, height)
+        if err != 0:
+            raise RuntimeError(f"FT_Set_Pixel_Sizes({width}, {height}) failed with error {err}")
+
+    def load_char(self, ch: str, flags: int) -> None:
+        err = self._lib_ref.FT_Load_Char(self._face, ord(ch), flags)
+        if err != 0:
+            raise RuntimeError(f"FT_Load_Char(U+{ord(ch):04X}) failed with error {err}")
+
+    @property
+    def glyph(self) -> _CtypesGlyphView:
+        return _CtypesGlyphView(self._face.contents.glyph.contents)
+
+    def __del__(self) -> None:
+        face = getattr(self, "_face", None)
+        lib = getattr(self, "_lib_ref", None)
+        if face and lib:
+            try:
+                lib.FT_Done_Face(face)
+            except Exception:
+                pass
+            self._face = None
+
+
+_WARNED_FT_FALLBACK = False
 
 # ---------------------------------------------------------------------------
 # .n4fp v1 binary format constants
@@ -64,7 +277,7 @@ SAMPLE_PASSAGE = (
     "鬱鬱葱葱，餐风露宿，警钟长鸣。"
     "天地玄黄，宇宙洪荒，日月盈昃，辰宿列张。"
     "电子书排版测试：16px / 20px / 24px，1bpp 与 2bpp 四阶灰度对比！"
-    "「繁體與簡體」— 龍龜齉，书香致远…"
+    "「繁體與簡體」— 龍龜齉，書香致遠，书香致远…"
 )
 
 CANDIDATE_FONTS = [
@@ -153,8 +366,65 @@ def rle_decode(encoded: bytes, expected_len: int) -> bytes:
 
 
 # ---------------------------------------------------------------------------
-# E-ink gamma-tuned rasterizer (1bpp and 2bpp 4-gray)
+# E-ink Inverse-Scattering Deadzone Gamma + CIE L* 2bpp quantizer & rasterizer
 # ---------------------------------------------------------------------------
+@dataclasses.dataclass(frozen=True)
+class QuantizeConfig:
+    tau_clean: float = 0.10
+    gamma: float = 1.7
+    rw: float = 0.44
+    rk: float = 0.035
+    sigma_epd: float | None = None
+
+    @classmethod
+    def resolve(
+        cls,
+        tau_clean: float | None = None,
+        gamma: float | None = None,
+        sigma_epd: float | None = None,
+        rw: float = 0.44,
+        rk: float = 0.035,
+    ) -> "QuantizeConfig":
+        if sigma_epd is not None:
+            coupled_tau = float(np.clip(0.05 + 0.12 * sigma_epd, 0.06, 0.15))
+            coupled_gamma = float(1.4 + 0.9 * sigma_epd)
+            eff_tau = coupled_tau if tau_clean is None else tau_clean
+            eff_gamma = coupled_gamma if gamma is None else gamma
+        else:
+            eff_tau = 0.10 if tau_clean is None else tau_clean
+            eff_gamma = 1.7 if gamma is None else gamma
+
+        if not (0.0 <= eff_tau < 1.0):
+            raise ValueError(f"tau_clean must be in [0, 1), got {eff_tau}")
+        if eff_gamma <= 0.0:
+            raise ValueError(f"gamma must be > 0, got {eff_gamma}")
+        if rw <= rk or rk < 0.0:
+            raise ValueError(f"Require 0 <= rk < rw, got rk={rk}, rw={rw}")
+        return cls(
+            tau_clean=eff_tau,
+            gamma=eff_gamma,
+            rw=rw,
+            rk=rk,
+            sigma_epd=sigma_epd,
+        )
+
+
+def cie_lstar(reflectance: np.ndarray | float, rw: float = 0.44) -> np.ndarray:
+    """Compute CIE L*(R) = 116 * (R / R_W)^(1/3) - 16 relative to paper white R_W."""
+    ratio = np.maximum(np.asarray(reflectance, dtype=np.float64) / rw, 0.0)
+    return 116.0 * np.cbrt(ratio) - 16.0
+
+
+def ssd2683_lstar_levels(rw: float = 0.44, rk: float = 0.035) -> tuple[np.ndarray, np.ndarray]:
+    """Return (lstar_levels, reflectance_levels) for SSD2683 2bpp hardware states
+    {0=black, 1=dark, 2=light, 3=white} spaced uniformly in CIE L*."""
+    l_k = float(cie_lstar(rk, rw))
+    l_w = float(cie_lstar(rw, rw))  # 100.0
+    l_levels = np.linspace(l_k, l_w, 4, dtype=np.float64)
+    r_levels = rw * np.power((l_levels + 16.0) / 116.0, 3.0)
+    return l_levels, r_levels
+
+
 @dataclasses.dataclass
 class RasterGlyph:
     codepoint: int
@@ -184,7 +454,10 @@ def pack_1bpp_rows(mask: np.ndarray) -> bytes:
 
 def pack_2bpp_rows(levels: np.ndarray) -> bytes:
     """Pack 2D uint8 ink levels (0..3) into row-aligned MSB-first 2bpp bytes.
-    0 = transparent/white, 1 = light gray, 2 = dark gray, 3 = black ink.
+    0 = transparent/white (SSD2683 level 3),
+    1 = light gray        (SSD2683 level 2),
+    2 = dark gray         (SSD2683 level 1),
+    3 = black ink         (SSD2683 level 0).
     """
     h, w = levels.shape
     if h == 0 or w == 0:
@@ -201,27 +474,51 @@ def pack_2bpp_rows(levels: np.ndarray) -> bytes:
     return bytes(out)
 
 
-def quantize_eink_2bpp(coverage: np.ndarray, gamma: float = 0.85) -> np.ndarray:
-    """Map continuous ink coverage [0.0, 1.0] to 2bpp E-ink ink levels {0, 1, 2, 3}.
+def quantize_eink_2bpp(
+    coverage: np.ndarray,
+    cfg: QuantizeConfig | None = None,
+) -> np.ndarray:
+    """Inverse-Scattering Deadzone Gamma (Gamma_{gamma,tau}) + CIE L* 2bpp quantization.
 
-    E-ink panels have ~15:1 contrast and slight optical dot gain on dark strokes;
-    a gentle gamma (< 1.0 boosts mid-tone coverage slightly so thin CJK strokes
-    don't break into pale gray) plus tuned thresholds yields crisp 4-gray text:
-      - level 0 (white/bg):   c_g < 0.14
-      - level 1 (light gray): 0.14 <= c_g < 0.42
-      - level 2 (dark gray):  0.42 <= c_g < 0.72
-      - level 3 (solid ink):  c_g >= 0.72
+    1. Deadzone + darkening curve on normalized coverage alpha in [0, 1]:
+       - alpha < tau_clean  => alpha_tilde = 0 (clears counter-space haze)
+       - alpha >= tau_clean => alpha_tilde = 1 - ((1 - alpha) / (1 - tau_clean))^gamma
+    2. Target reflectance:
+       R_aim = (1 - alpha_tilde) * R_W + alpha_tilde * R_K
+    3. Nearest CIE L*(R) quantization against 4 L*-spaced SSD2683 hardware levels
+       q in {0=black, 1=dark, 2=light, 3=white}, stored in .n4fp as ink = 3 - q.
     """
-    c = np.clip(coverage, 0.0, 1.0)
-    cg = np.power(c, gamma, where=c > 0, out=np.zeros_like(c))
-    levels = np.zeros(cg.shape, dtype=np.uint8)
-    levels[cg >= 0.14] = 1
-    levels[cg >= 0.42] = 2
-    levels[cg >= 0.72] = 3
-    return levels
+    if cfg is None:
+        cfg = QuantizeConfig()
+    alpha = np.clip(np.asarray(coverage, dtype=np.float64), 0.0, 1.0)
+
+    alpha_tilde = np.zeros_like(alpha)
+    active = alpha >= cfg.tau_clean
+    if np.any(active):
+        norm = np.clip((1.0 - alpha[active]) / (1.0 - cfg.tau_clean), 0.0, 1.0)
+        alpha_tilde[active] = 1.0 - np.power(norm, cfg.gamma)
+
+    r_aim = (1.0 - alpha_tilde) * cfg.rw + alpha_tilde * cfg.rk
+    l_aim = cie_lstar(r_aim, cfg.rw)
+    l_hw, _ = ssd2683_lstar_levels(cfg.rw, cfg.rk)
+
+    hw_level = np.argmin(np.abs(l_aim[..., None] - l_hw), axis=-1).astype(np.uint8)
+    # .n4fp stores ink = 3 - hw_level so Blit2BppToFramebuffer recovers hw_level.
+    return (3 - hw_level).astype(np.uint8)
 
 
-def synthetic_glyph(cp: int, pixel_size: int, bpp: int) -> RasterGlyph:
+def quantize_naive_linear_2bpp(coverage: np.ndarray) -> np.ndarray:
+    """Naive uniform linear 2bpp quantization (no deadzone-gamma, no CIE L*) for comparison."""
+    c = np.clip(np.asarray(coverage, dtype=np.float64), 0.0, 1.0)
+    return np.rint(c * 3.0).astype(np.uint8)
+
+
+def synthetic_glyph(
+    cp: int,
+    pixel_size: int,
+    bpp: int,
+    qcfg: QuantizeConfig | None = None,
+) -> RasterGlyph:
     """Deterministic fallback glyph if no system CJK font is available."""
     is_wide = cp >= 0x2000
     adv = pixel_size if is_wide else max(1, pixel_size // 2)
@@ -245,36 +542,167 @@ def synthetic_glyph(cp: int, pixel_size: int, bpp: int) -> RasterGlyph:
                 grid[row, col] = 0.45
     if bpp == 1:
         raw = pack_1bpp_rows(grid >= 0.5)
+    elif pixel_size <= 16:
+        raw = pack_2bpp_rows(np.where(grid >= 0.5, 3, 0).astype(np.uint8))
     else:
-        raw = pack_2bpp_rows(quantize_eink_2bpp(grid))
+        raw = pack_2bpp_rows(quantize_eink_2bpp(grid, qcfg))
     return RasterGlyph(cp, w, h, 1, 1, adv, raw)
 
 
+def _unpack_ft_mono_bitmap(bm: object) -> np.ndarray:
+    """Unpack a FreeType FT_PIXEL_MODE_MONO bitmap into a (rows, width) uint8 {0, 1} array."""
+    rows = int(bm.rows)  # type: ignore[attr-defined]
+    width = int(bm.width)  # type: ignore[attr-defined]
+    pitch = int(bm.pitch)  # type: ignore[attr-defined]
+    buf = bm.buffer  # type: ignore[attr-defined]
+    if rows == 0 or width == 0:
+        return np.zeros((0, 0), dtype=np.uint8)
+    abs_pitch = abs(pitch)
+    raw = np.frombuffer(bytes(buf), dtype=np.uint8).reshape((rows, abs_pitch))
+    if pitch < 0:
+        raw = raw[::-1]
+    bits = np.unpackbits(raw, axis=1)[:, :width]
+    return bits.astype(np.uint8)
+
+
+def _unpack_ft_gray_bitmap(bm: object) -> np.ndarray:
+    """Unpack a FreeType 8-bit grayscale bitmap into a (rows, width) float32 [0, 1] array."""
+    rows = int(bm.rows)  # type: ignore[attr-defined]
+    width = int(bm.width)  # type: ignore[attr-defined]
+    pitch = int(bm.pitch)  # type: ignore[attr-defined]
+    buf = bm.buffer  # type: ignore[attr-defined]
+    if rows == 0 or width == 0:
+        return np.zeros((0, 0), dtype=np.float32)
+    abs_pitch = abs(pitch)
+    raw = np.frombuffer(bytes(buf), dtype=np.uint8).reshape((rows, abs_pitch))
+    if pitch < 0:
+        raw = raw[::-1]
+    return raw[:, :width].astype(np.float32) / 255.0
+
+
 class FontRasterizer:
-    def __init__(self, font_path: Path | None, pixel_size: int, supersample: int = 4):
+    def __init__(
+        self,
+        font_path: Path | None,
+        pixel_size: int,
+        supersample: int = 4,
+        engine: str = "freetype",
+        qcfg: QuantizeConfig | None = None,
+    ):
         self.font_path = font_path
         self.pixel_size = pixel_size
         self.supersample = supersample
+        self.qcfg = qcfg if qcfg is not None else QuantizeConfig()
         self.line_height = pixel_size + 4
         self.ascent = pixel_size - 1
         self.descent = self.line_height - self.ascent
+
+        self.ft_face = None
+        self.font_1x = None
+        self.font_ss = None
+        self.active_engine = "synthetic"
+
         if font_path is not None:
-            self.font_1x = ImageFont.truetype(str(font_path), pixel_size)
-            self.font_ss = ImageFont.truetype(str(font_path), pixel_size * supersample)
+            global _WARNED_FT_FALLBACK
+            want_ft = engine == "freetype"
+            if want_ft:
+                ft_err: Exception | None = None
+                if HAS_FREETYPE_PY:
+                    try:
+                        face = freetype.Face(str(font_path))
+                        face.set_pixel_sizes(0, pixel_size)
+                        self.ft_face = face
+                        self.active_engine = "freetype"
+                    except Exception as exc:
+                        ft_err = exc
+                if self.ft_face is None:
+                    try:
+                        cface = _CtypesFreeTypeFace(str(font_path))
+                        cface.set_pixel_sizes(0, pixel_size)
+                        self.ft_face = cface
+                        self.active_engine = "freetype"
+                    except Exception as exc:
+                        ft_err = exc
+                if self.ft_face is None and not _WARNED_FT_FALLBACK:
+                    _WARNED_FT_FALLBACK = True
+                    print(
+                        f"Warning: FreeType unavailable ({ft_err}); falling back to Pillow rasterizer.",
+                        file=sys.stderr,
+                    )
+
+            if self.ft_face is None:
+                self.font_1x = ImageFont.truetype(str(font_path), pixel_size)
+                self.font_ss = ImageFont.truetype(str(font_path), pixel_size * supersample)
+                self.active_engine = "pillow"
+
+    def _crop_and_pack(
+        self,
+        cp: int,
+        pixels: np.ndarray,
+        base_x_off: int,
+        base_y_off: int,
+        adv: int,
+        bpp: int,
+    ) -> RasterGlyph:
+        nz = np.argwhere(pixels > 0)
+        if nz.size == 0:
+            return RasterGlyph(cp, 0, 0, 0, 0, min(255, adv), b"")
+        top, left = int(nz[:, 0].min()), int(nz[:, 1].min())
+        bottom, right = int(nz[:, 0].max()) + 1, int(nz[:, 1].max()) + 1
+        cropped = pixels[top:bottom, left:right]
+        h, w = cropped.shape
+        x_off = max(-128, min(127, base_x_off + left))
+        y_off = max(-128, min(127, base_y_off + top))
+        raw = pack_1bpp_rows(cropped > 0) if bpp == 1 else pack_2bpp_rows(cropped)
+        return RasterGlyph(cp, w, h, x_off, y_off, min(255, adv), raw)
+
+    def _rasterize_freetype(self, cp: int, bpp: int, naive_linear: bool = False) -> RasterGlyph:
+        assert self.ft_face is not None
+        # 3-Tier Nyquist Routing:
+        # - 16px (Small, near Nyquist collapse boundary) or any 1bpp face:
+        #   FT_LOAD_TARGET_MONO | FT_LOAD_FORCE_AUTOHINT (drop-out control, zero fog).
+        # - 20px (Medium) & 24px (Large) 2bpp:
+        #   FT_LOAD_FORCE_AUTOHINT (FreeType af_cjk grid-fitting).
+        use_mono = (bpp == 1) or (self.pixel_size <= 16 and not naive_linear)
+        if naive_linear:
+            flags = FT_LOAD_RENDER | FT_LOAD_NO_HINTING
+        elif use_mono:
+            flags = FT_LOAD_RENDER | FT_LOAD_TARGET_MONO | FT_LOAD_FORCE_AUTOHINT
         else:
-            self.font_1x = None
-            self.font_ss = None
+            flags = FT_LOAD_RENDER | FT_LOAD_FORCE_AUTOHINT
 
-    def rasterize(self, cp: int, bpp: int) -> RasterGlyph:
-        if self.font_ss is None or self.font_1x is None:
-            return synthetic_glyph(cp, self.pixel_size, bpp)
+        self.ft_face.load_char(chr(cp), flags)
+        slot = self.ft_face.glyph
+        adv = max(1, int(round(slot.advance.x / 64.0)))
+        if cp == 0x20 or cp == 0x3000:
+            return RasterGlyph(cp, 0, 0, 0, 0, min(255, adv), b"")
 
+        bm = slot.bitmap
+        if bm.rows == 0 or bm.width == 0:
+            return RasterGlyph(cp, 0, 0, 0, 0, min(255, adv), b"")
+
+        base_x_off = int(slot.bitmap_left)
+        base_y_off = self.ascent - int(slot.bitmap_top)
+
+        if use_mono:
+            mask = _unpack_ft_mono_bitmap(bm)
+            pixels = mask if bpp == 1 else (mask * 3).astype(np.uint8)
+        else:
+            cov = _unpack_ft_gray_bitmap(bm)
+            if naive_linear:
+                pixels = quantize_naive_linear_2bpp(cov)
+            else:
+                pixels = quantize_eink_2bpp(cov, self.qcfg)
+
+        return self._crop_and_pack(cp, pixels, base_x_off, base_y_off, adv, bpp)
+
+    def _rasterize_pillow(self, cp: int, bpp: int, naive_linear: bool = False) -> RasterGlyph:
+        assert self.font_ss is not None and self.font_1x is not None
         ch = chr(cp)
         adv = max(1, int(round(self.font_1x.getlength(ch))))
         if cp == 0x20 or cp == 0x3000:
-            return RasterGlyph(cp, 0, 0, 0, 0, adv, b"")
+            return RasterGlyph(cp, 0, 0, 0, 0, min(255, adv), b"")
 
-        # Canvas generously padded to capture any overhang / side bearings
         ss = self.supersample
         pad_x = 4
         canvas_w = max(adv, self.pixel_size) + pad_x * 2
@@ -287,24 +715,23 @@ class FontRasterizer:
         down = img.resize((canvas_w, canvas_h), Image.Resampling.BOX)
         cov = np.asarray(down, dtype=np.float32) / 255.0
 
-        if bpp == 1:
-            pixels = (cov >= 0.5).astype(np.uint8)
+        use_mono = (bpp == 1) or (self.pixel_size <= 16 and not naive_linear)
+        if use_mono:
+            mask = (cov >= 0.5).astype(np.uint8)
+            pixels = mask if bpp == 1 else (mask * 3).astype(np.uint8)
+        elif naive_linear:
+            pixels = quantize_naive_linear_2bpp(cov)
         else:
-            pixels = quantize_eink_2bpp(cov)
+            pixels = quantize_eink_2bpp(cov, self.qcfg)
 
-        nz = np.argwhere(pixels > 0)
-        if nz.size == 0:
-            return RasterGlyph(cp, 0, 0, 0, 0, adv, b"")
+        return self._crop_and_pack(cp, pixels, -pad_x, -2, adv, bpp)
 
-        top, left = int(nz[:, 0].min()), int(nz[:, 1].min())
-        bottom, right = int(nz[:, 0].max()) + 1, int(nz[:, 1].max()) + 1
-        cropped = pixels[top:bottom, left:right]
-        h, w = cropped.shape
-        x_off = max(-128, min(127, left - pad_x))
-        y_off = max(-128, min(127, top - 2))
-
-        raw = pack_1bpp_rows(cropped > 0) if bpp == 1 else pack_2bpp_rows(cropped)
-        return RasterGlyph(cp, w, h, x_off, y_off, min(255, adv), raw)
+    def rasterize(self, cp: int, bpp: int, naive_linear: bool = False) -> RasterGlyph:
+        if self.ft_face is not None:
+            return self._rasterize_freetype(cp, bpp, naive_linear=naive_linear)
+        if self.font_ss is not None and self.font_1x is not None:
+            return self._rasterize_pillow(cp, bpp, naive_linear=naive_linear)
+        return synthetic_glyph(cp, self.pixel_size, bpp, self.qcfg)
 
 
 # ---------------------------------------------------------------------------
@@ -564,18 +991,25 @@ def render_preview_png(
     font_path: Path | None,
     preview_path: Path,
     glyph_maps: dict[tuple[int, int], tuple[FontRasterizer, dict[int, RasterGlyph]]],
+    naive_24_map: dict[int, RasterGlyph],
+    qcfg: QuantizeConfig,
+    active_engine: str,
 ) -> None:
-    line_text = "风从海上来 鬱餐警 墨水屏排版 20/24px"
-    zoom_chars = "鬱餐警风海"
+    line_text = "风从海上来 鬱餐警書 墨水屏排版 16/20/24px"
+    zoom_chars = "鬱餐警書"
 
-    canvas_w = 720
-    canvas_h = 460
+    canvas_w = 780
+    canvas_h = 800
     img = Image.new("L", (canvas_w, canvas_h), 255)
     draw = ImageDraw.Draw(img)
     label_font = ImageFont.load_default()
 
-    def blit_line(y_top: int, size: int, bpp: int, scale_nn: float = 1.0) -> None:
-        _, gmap = glyph_maps[(size, bpp)]
+    def blit_line(
+        y_top: int,
+        gmap: dict[int, RasterGlyph],
+        bpp: int,
+        scale_nn: float = 1.0,
+    ) -> None:
         pen_x = 18
         for ch in line_text:
             g = gmap.get(ord(ch))
@@ -593,7 +1027,6 @@ def render_preview_png(
                 else:
                     px = pen_x + g.x_offset
                     py = y_top + g.y_offset
-                # Alpha-composite non-white pixels onto white canvas
                 patch_arr = np.asarray(patch)
                 dst = np.asarray(img)
                 h, w = patch_arr.shape
@@ -607,48 +1040,73 @@ def render_preview_png(
             pen_x += int(round(g.advance * scale_nn))
 
     rows = [
-        ("1. Unifont-style 16px 1bpp -> 24px NN (current Large)", 16, 1, 1.5),
-        ("2. Native 20px 1bpp (Fast partial turns)", 20, 1, 1.0),
-        ("3. Native 24px 1bpp (Fast partial turns)", 24, 1, 1.0),
-        ("4. Native 20px 2bpp 4-gray (Present2Bpp Quality)", 20, 2, 1.0),
-        ("5. Native 24px 2bpp 4-gray (Present2Bpp Quality)", 24, 2, 1.0),
+        ("1. 16px->24px NN (1bpp mono autohint baseline)", glyph_maps[(16, 1)][1], 1, 1.5),
+        ("2. 20px 2bpp (af_cjk + deadzone-Gamma + L*)", glyph_maps[(20, 2)][1], 2, 1.0),
+        ("3. 24px 1bpp (mono autohint)", glyph_maps[(24, 1)][1], 1, 1.0),
+        ("4. 24px naive 2bpp (linear, unhinted)", naive_24_map, 2, 1.0),
+        ("5. 24px af_cjk + deadzone-Gamma + L* 2bpp", glyph_maps[(24, 2)][1], 2, 1.0),
     ]
 
     font_label = font_path.name if font_path else "synthetic-fallback"
-    draw.text((16, 8), f"Note4 CJK Font Pipeline Comparison (source: {font_label})", fill=0, font=label_font)
+    draw.text(
+        (16, 8),
+        (
+            f"Note4 E-Ink CJK Comparison | font={font_label} | engine={active_engine} | "
+            f"tau={qcfg.tau_clean:.3f} gamma={qcfg.gamma:.2f} Rw={qcfg.rw:.2f} Rk={qcfg.rk:.3f}"
+        ),
+        fill=0,
+        font=label_font,
+    )
     draw.line([(16, 24), (canvas_w - 16, 24)], fill=160, width=1)
 
     y = 32
-    for title, sz, bpp, scale in rows:
+    for title, gmap, bpp, scale in rows:
         draw.text((18, y), title, fill=80, font=label_font)
-        blit_line(y + 14, sz, bpp, scale)
+        blit_line(y + 14, gmap, bpp, scale)
         y += 50
 
-    # 4x zoomed dense-character comparison strip at bottom
-    draw.line([(16, y + 4), (canvas_w - 16, y + 4)], fill=160, width=1)
-    draw.text((18, y + 10), "4x Zoom on Dense Glyphs: [16px NN->24px] vs [24px 1bpp] vs [24px 2bpp 4-gray]", fill=0, font=label_font)
-    zy = y + 28
-    modes = [(16, 1, 1.5, "16->24 NN"), (24, 1, 1.0, "24px 1bpp"), (24, 2, 1.0, "24px 2bpp")]
-    col_x = 18
-    for sz, bpp, scale, tag in modes:
-        draw.text((col_x, zy), tag, fill=80, font=label_font)
-        _, gmap = glyph_maps[(sz, bpp)]
-        gx = col_x
-        for ch in zoom_chars[:2]:  # Show 鬱 and 餐 at 4x zoom
+    # 4x zoomed dense-character comparison grid: 4 modes x 4 glyphs (鬱, 餐, 警, 書)
+    draw.line([(16, y + 6), (canvas_w - 16, y + 6)], fill=160, width=1)
+    draw.text(
+        (18, y + 12),
+        "4x Zoom on Dense CJK Glyphs (U+9B31, U+9910, U+8B66, U+66F8):",
+        fill=0,
+        font=label_font,
+    )
+
+    zoom_modes = [
+        ("16px->24px NN", glyph_maps[(16, 1)][1], 1, 1.5),
+        ("24px 1bpp\n(mono autohint)", glyph_maps[(24, 1)][1], 1, 1.0),
+        ("24px naive 2bpp\n(linear)", naive_24_map, 2, 1.0),
+        ("24px af_cjk +\ndeadzone-Gamma\n+ L* 2bpp", glyph_maps[(24, 2)][1], 2, 1.0),
+    ]
+
+    col_starts = [210 + i * 136 for i in range(len(zoom_chars))]
+    zy = y + 32
+    for idx, ch in enumerate(zoom_chars):
+        draw.text((col_starts[idx], zy), f"U+{ord(ch):04X}", fill=80, font=label_font)
+    zy += 16
+
+    for tag, gmap, bpp, scale in zoom_modes:
+        draw.multiline_text((18, zy + 24), tag, fill=40, font=label_font, spacing=4)
+        for idx, ch in enumerate(zoom_chars):
             g = gmap.get(ord(ch))
+            gx = col_starts[idx]
             if g and g.width > 0 and g.height > 0:
                 arr = unpack_glyph_to_gray(g, bpp)
                 patch = Image.fromarray(arr)
                 if scale != 1.0:
                     patch = patch.resize(
-                        (int(round(g.width * scale)), int(round(g.height * scale))),
+                        (max(1, int(round(g.width * scale))), max(1, int(round(g.height * scale)))),
                         Image.Resampling.NEAREST,
                     )
                 zoomed = patch.resize((patch.width * 4, patch.height * 4), Image.Resampling.NEAREST)
-                img.paste(zoomed, (gx, zy + 16))
-                draw.rectangle([gx, zy + 16, gx + zoomed.width - 1, zy + 16 + zoomed.height - 1], outline=200)
-                gx += zoomed.width + 10
-        col_x += 235
+                img.paste(zoomed, (gx, zy))
+                draw.rectangle(
+                    [gx, zy, gx + zoomed.width - 1, zy + zoomed.height - 1],
+                    outline=190,
+                )
+        zy += 116
 
     preview_path.parent.mkdir(parents=True, exist_ok=True)
     img.save(preview_path)
@@ -657,7 +1115,11 @@ def render_preview_png(
 # ---------------------------------------------------------------------------
 # Benchmark 8,500 glyphs across 16/20/24px x 1bpp/2bpp
 # ---------------------------------------------------------------------------
-def run_benchmark_8500(font_path: Path | None) -> None:
+def run_benchmark_8500(
+    font_path: Path | None,
+    engine: str,
+    qcfg: QuantizeConfig,
+) -> None:
     cps = benchmark_8500_codepoints()
     ranges = build_ranges(cps)
     meta_bytes = (
@@ -665,9 +1127,21 @@ def run_benchmark_8500(font_path: Path | None) -> None:
         + len(ranges) * struct.calcsize(RANGE_FMT)
         + len(cps) * struct.calcsize(METRIC_FMT)
     )
-    print(f"\n=== 8,500-Glyph Flash Footprint Benchmark (font: {font_path.name if font_path else 'synthetic'}) ===")
-    print(f"Codepoints: {len(cps)} | Contiguous ranges: {len(ranges)} | Per-face metadata: {meta_bytes:,} B ({meta_bytes/1024:.1f} KiB)")
-    print(f"{'Face':<12} {'Raw Bitmap':>12} {'Raw Total':>12} {'RLE Total':>12} {'Zlib64 Total':>13} {'% of 2.93MiB':>13}")
+    probe_rast = FontRasterizer(font_path, 16, supersample=2, engine=engine, qcfg=qcfg)
+    active_engine = probe_rast.active_engine
+    print(
+        f"\n=== 8,500-Glyph Flash Footprint Benchmark "
+        f"(font: {font_path.name if font_path else 'synthetic'}, engine: {active_engine}, "
+        f"tau={qcfg.tau_clean:.3f}, gamma={qcfg.gamma:.2f}) ==="
+    )
+    print(
+        f"Codepoints: {len(cps)} | Contiguous ranges: {len(ranges)} | "
+        f"Per-face metadata: {meta_bytes:,} B ({meta_bytes/1024:.1f} KiB)"
+    )
+    print(
+        f"{'Face':<12} {'Raw Bitmap':>12} {'Raw Total':>12} "
+        f"{'RLE Total':>12} {'Zlib64 Total':>13} {'% of 2.93MiB':>13}"
+    )
     print("-" * 78)
 
     totals_raw = {}
@@ -675,7 +1149,7 @@ def run_benchmark_8500(font_path: Path | None) -> None:
     totals_zlib = {}
 
     for size in (16, 20, 24):
-        rast = FontRasterizer(font_path, size, supersample=2)
+        rast = FontRasterizer(font_path, size, supersample=2, engine=engine, qcfg=qcfg)
         for bpp in (1, 2):
             glyphs = [rast.rasterize(cp, bpp) for cp in cps]
             raw_bm = sum(len(g.raw_bitmap) for g in glyphs)
@@ -702,7 +1176,8 @@ def run_benchmark_8500(font_path: Path | None) -> None:
     # Combo summaries
     combos = [
         ("16+20+24px 1bpp only (3 faces)", [(16, 1), (20, 1), (24, 1)]),
-        ("16+20+24px 2bpp only (3 faces, threshold->1bpp)", [(16, 2), (20, 2), (24, 2)]),
+        ("3-Tier Nyquist: 16px 1bpp + 20/24px 2bpp (3f)", [(16, 1), (20, 2), (24, 2)]),
+        ("16+20+24px 2bpp only (3 faces)", [(16, 2), (20, 2), (24, 2)]),
         ("All 6 faces (16/20/24px x 1bpp+2bpp)", [(16, 1), (16, 2), (20, 1), (20, 2), (24, 1), (24, 2)]),
     ]
     for label, keys in combos:
@@ -716,15 +1191,70 @@ def run_benchmark_8500(font_path: Path | None) -> None:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Generate .n4fp CJK font pack prototype & benchmark Flash budgets.")
+    parser = argparse.ArgumentParser(
+        description="Generate .n4fp CJK font pack prototype & benchmark Flash budgets."
+    )
     parser.add_argument("--font", type=str, default=None, help="Path to CJK TTF/TTC/OTF font file.")
     parser.add_argument("--output", type=Path, default=Path("sample_cjk.n4fp"), help="Output sample .n4fp path.")
     parser.add_argument("--preview", type=Path, default=None, help="Optional side-by-side comparison PNG path.")
     parser.add_argument("--benchmark-8500", action="store_true", help="Run 8,500-glyph Flash footprint benchmark.")
+    parser.add_argument(
+        "--engine",
+        choices=["freetype", "pillow"],
+        default="freetype",
+        help="Rasterization engine: freetype (af_cjk auto-hinter, default) or pillow fallback.",
+    )
+    parser.add_argument(
+        "--tau-clean",
+        type=float,
+        default=None,
+        help="Counter-space haze deadzone threshold tau_clean in [0, 1) (default: 0.10, or coupled from --sigma-epd).",
+    )
+    parser.add_argument(
+        "--gamma",
+        type=float,
+        default=None,
+        help="Inverse-scattering darkening gamma > 0 (default: 1.7, or coupled from --sigma-epd).",
+    )
+    parser.add_argument(
+        "--sigma-epd",
+        type=float,
+        default=None,
+        help="Optional E-Ink PSF sigma (px) coupling tau_clean=clip(0.05+0.12*sigma,0.06,0.15) and gamma=1.4+0.9*sigma.",
+    )
+    parser.add_argument(
+        "--rw",
+        type=float,
+        default=0.44,
+        help="E-Ink paper white reflectance R_W (default: 0.44).",
+    )
+    parser.add_argument(
+        "--rk",
+        type=float,
+        default=0.035,
+        help="E-Ink black ink reflectance R_K (default: 0.035).",
+    )
     args = parser.parse_args()
 
+    qcfg = QuantizeConfig.resolve(
+        tau_clean=args.tau_clean,
+        gamma=args.gamma,
+        sigma_epd=args.sigma_epd,
+        rw=args.rw,
+        rk=args.rk,
+    )
     font_path = discover_cjk_font(args.font)
-    print(f"Using font: {font_path if font_path else 'synthetic fallback'}")
+    l_hw, r_hw = ssd2683_lstar_levels(qcfg.rw, qcfg.rk)
+    print(f"Using font:   {font_path if font_path else 'synthetic fallback'}")
+    print(
+        f"Quantization: tau_clean={qcfg.tau_clean:.3f}, gamma={qcfg.gamma:.3f}, "
+        f"R_W={qcfg.rw:.3f}, R_K={qcfg.rk:.3f}"
+        + (f" (sigma_epd={qcfg.sigma_epd:.3f})" if qcfg.sigma_epd is not None else "")
+    )
+    print(
+        "SSD2683 L*:   "
+        + ", ".join(f"L{i}={l_hw[i]:.1f} (R={r_hw[i]:.4f})" for i in range(4))
+    )
 
     cps = sample_codepoints()
     specs = [
@@ -738,11 +1268,20 @@ def main() -> int:
 
     faces_data = []
     glyph_maps: dict[tuple[int, int], tuple[FontRasterizer, dict[int, RasterGlyph]]] = {}
+    active_engine = "synthetic"
     for spec in specs:
-        rast = FontRasterizer(font_path, spec.pixel_size, supersample=4)
+        rast = FontRasterizer(
+            font_path,
+            spec.pixel_size,
+            supersample=4,
+            engine=args.engine,
+            qcfg=qcfg,
+        )
+        active_engine = rast.active_engine
         glyphs = [rast.rasterize(cp, spec.bpp) for cp in cps]
         faces_data.append((spec, rast, glyphs))
         glyph_maps[(spec.pixel_size, spec.bpp)] = (rast, {g.codepoint: g for g in glyphs})
+    print(f"Engine:       {active_engine}")
 
     pack_bytes = build_n4fp(faces_data)
     args.output.parent.mkdir(parents=True, exist_ok=True)
@@ -750,11 +1289,13 @@ def main() -> int:
     print(f"Wrote sample .n4fp: {args.output} ({len(pack_bytes):,} bytes, {len(specs)} faces, {len(cps)} glyphs/face)")
 
     if args.preview:
-        render_preview_png(font_path, args.preview, glyph_maps)
+        rast_24 = glyph_maps[(24, 2)][0]
+        naive_24_map = {cp: rast_24.rasterize(cp, 2, naive_linear=True) for cp in cps}
+        render_preview_png(font_path, args.preview, glyph_maps, naive_24_map, qcfg, active_engine)
         print(f"Wrote preview PNG:  {args.preview}")
 
     if args.benchmark_8500:
-        run_benchmark_8500(font_path)
+        run_benchmark_8500(font_path, args.engine, qcfg)
 
     return 0
 
