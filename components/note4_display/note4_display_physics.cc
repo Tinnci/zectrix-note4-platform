@@ -59,6 +59,20 @@ bool PhysicsModel::SetParameters(const PhysicsParameters& p) {
     return true;
 }
 
+uint32_t PhysicsModel::ViscosityKappaQ16ForTemp(int8_t temp_c) {
+    // Arrhenius-approximated viscosity scaling kappa(T) in Q16.16:
+    // >=15 C: 1.00x (65536), 10 C: 1.25x (81920), 5 C: 1.50x (98304), <=0 C: 2.00x (131072).
+    if (temp_c >= 15) return kDebtOne;
+    if (temp_c <= 0) return kDebtOne * 2;
+    if (temp_c >= 10) {
+        return kDebtOne + static_cast<uint32_t>(15 - temp_c) * (kDebtOne / 4) / 5;
+    }
+    if (temp_c >= 5) {
+        return (kDebtOne * 5 / 4) + static_cast<uint32_t>(10 - temp_c) * (kDebtOne / 4) / 5;
+    }
+    return (kDebtOne * 3 / 2) + static_cast<uint32_t>(5 - temp_c) * (kDebtOne / 2) / 5;
+}
+
 uint16_t PhysicsModel::EnvironmentGain(const PhysicsEnvironment& e) const {
     const auto& p = parameters_;
     uint32_t gain = p.unknown_temperature_gain_q8;
@@ -94,6 +108,7 @@ PhysicsPrediction PhysicsModel::Predict(const FrameActivity& activity,
     const auto& p = parameters_;
     const uint64_t elapsed_ms = now_us >= completed_us_ ? (now_us - completed_us_) / 1000 : 0;
     const uint32_t gain = static_cast<uint32_t>(prediction.gain_q8) * 256;
+    const uint32_t kappa_q16 = ViscosityKappaQ16();
     for (std::size_t index = 0; index < kPhysicsTiles; ++index) {
         const auto& tile = activity.tiles[index];
         const uint32_t flips = std::min<uint32_t>(tile.black_to_white + tile.white_to_black, kTilePixels);
@@ -114,7 +129,10 @@ PhysicsPrediction PhysicsModel::Predict(const FrameActivity& activity,
             static_cast<uint64_t>(p.memory_weight_q8) * Multiply(magnitude, density);
         // Round positive stress upward so tiny calibrated coefficients cannot
         // make repeated one-pixel transitions disappear into a quantization gap.
-        const uint32_t increment = Saturate((weighted * prediction.gain_q8 + 65535) / 65536);
+        uint32_t increment = Saturate((weighted * prediction.gain_q8 + 65535) / 65536);
+        if (kappa_q16 != kDebtOne) {
+            increment = Saturate((static_cast<uint64_t>(increment) * kappa_q16 + kDebtOne - 1) / kDebtOne);
+        }
         prediction.next.debt_q16[index] = Saturate(
             static_cast<uint64_t>(Retain(state_.debt_q16[index], p.debt_tau_ms, elapsed_ms)) + increment);
     }

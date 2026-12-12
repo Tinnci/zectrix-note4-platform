@@ -370,6 +370,10 @@ esp_err_t DisplayService::RecordRefresh(Observation& observation, esp_err_t resu
     if (note4_epd_read_metrics(driver_handle_, &after) == ESP_OK) {
         temperature_centi_c_ = after.temperature_centi_c;
         temperature_sampled_us_ = after.temperature_sampled_us;
+        int8_t last_temp_c = 25;
+        if (note4_epd_last_temperature_c(driver_handle_, &last_temp_c) == ESP_OK) {
+            physics_.SetTemperatureC(last_temp_c);
+        }
         if (observation.metrics_known) {
             const auto& before = observation.before;
             frame.flags |= DriverMetricsKnown;

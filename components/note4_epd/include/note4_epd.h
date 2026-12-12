@@ -100,6 +100,9 @@ esp_err_t note4_epd_set_calibration(note4_epd_handle_t handle,
 /** Copy counters under the existing driver mutex without accessing the panel. */
 esp_err_t note4_epd_read_metrics(note4_epd_handle_t handle, note4_epd_metrics_t* metrics);
 
+/** Return the last valid temperature sampled from the panel sensor (defaults to 25 C). */
+esp_err_t note4_epd_last_temperature_c(note4_epd_handle_t handle, int8_t* temp_c);
+
 /** Copy a bounded range of the existing 1bpp shadow without powering the panel. */
 esp_err_t note4_epd_copy_shadow(note4_epd_handle_t handle, size_t offset,
                                   uint8_t* destination, size_t size);
@@ -167,8 +170,9 @@ esp_err_t note4_epd_refresh_full_4bpp(note4_epd_handle_t handle,
                                         size_t framebuffer_size);
 /** Full-screen four-tone input, four MSB-first pixels per byte, 0=black,
  * 3=white. Interior tones use the active optical profile at 333/667 permille.
- * Uses the same OTP-white + five-pass transaction, not a faster waveform.
- * No full 4bpp expansion buffer and no grayscale partial refresh.
+ * Uses the dedicated 2-pass 4-gray waveform sequence on top of the OTP-white
+ * base (3 refresh triggers total). No full 4bpp expansion buffer and no
+ * grayscale partial refresh.
  */
 esp_err_t note4_epd_refresh_full_2bpp(note4_epd_handle_t handle, const uint8_t* framebuffer,
                                       size_t framebuffer_size);
