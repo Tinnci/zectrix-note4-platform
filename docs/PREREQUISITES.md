@@ -83,17 +83,6 @@ Use `gh milestone` for daily milestone operations, `gh issue` for issues, and
 fields. `gh-milestone` is optional command-syntax convenience only. It does
 not repair proxy transport EOF failures. It is not a prerequisite gate.
 
-## Device gate
-
-Before development flashing:
-
-1. Confirm the board model and serial device.
-2. Run the private backup repository's `verify-backup.sh`.
-3. Record the device identity and flash ID privately.
-4. Confirm that no erase, write or eFuse command is part of the diagnostic.
-
-The first development flash is a separate, explicitly approved action.
-
 ## EPD gate
 
 Keep optical analysis in the EPD Lab repository's own environment. Do not
