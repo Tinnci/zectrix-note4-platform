@@ -54,6 +54,30 @@ const ble_uuid128_t kNoteToPhoneUuid = BLE_UUID128_INIT(
     0x9d, 0x29, 0x8f, 0x67, 0x4a, 0xe2, 0x47, 0xbb,
     0x95, 0x08, 0xa9, 0x15, 0x3f, 0x5e, 0xc1, 0x12);
 
+class SemaphoreGuard {
+public:
+    explicit SemaphoreGuard(SemaphoreHandle_t semaphore,
+                            TickType_t timeout = portMAX_DELAY)
+        : semaphore_(semaphore) {
+        locked_ = semaphore_ != nullptr &&
+                  xSemaphoreTake(semaphore_, timeout) == pdTRUE;
+    }
+    ~SemaphoreGuard() {
+        if (locked_) {
+            xSemaphoreGive(semaphore_);
+        }
+    }
+
+    SemaphoreGuard(const SemaphoreGuard&) = delete;
+    SemaphoreGuard& operator=(const SemaphoreGuard&) = delete;
+
+    bool locked() const { return locked_; }
+
+private:
+    SemaphoreHandle_t semaphore_ = nullptr;
+    bool locked_ = false;
+};
+
 inline int NotifyOnlyAccess(uint16_t, uint16_t, ble_gatt_access_ctxt* context,
                      void*) {
     if (context == nullptr) return BLE_ATT_ERR_UNLIKELY;
@@ -141,6 +165,18 @@ struct BleLink::Impl {
     std::size_t received_count = 0;
     bool discard_received_after_release = false;
 
+    void ReleasePrimitives() {
+        auto destroy = [](SemaphoreHandle_t& handle) {
+            if (handle != nullptr) {
+                vSemaphoreDelete(handle);
+                handle = nullptr;
+            }
+        };
+        destroy(session_event);
+        destroy(lock);
+        destroy(advertise_mutex);
+    }
+
     void ClearReceivedQueue() {
         if (received_borrowed) {
             discard_received_after_release = true;
@@ -182,18 +218,19 @@ struct BleLink::Impl {
         AdvertiseIntent intent = AdvertiseIntent::kNone;
         int32_t window_ms = kDefaultPairingWindowMs;
         const char* skip_reason = nullptr;
-        xSemaphoreTake(lock, portMAX_DELAY);
-        intent = pending_advertise.exchange(AdvertiseIntent::kNone,
-                                            std::memory_order_acq_rel);
-        window_ms = advertise_window_ms.load(std::memory_order_acquire);
-        if (!synchronized) {
-            skip_reason = "not_synchronized";
-        } else if (state == BleState::kFault) {
-            skip_reason = "fault";
-        } else if (connection_handle != kNoConnection) {
-            skip_reason = "connected";
+        {
+            SemaphoreGuard guard(lock);
+            intent = pending_advertise.exchange(AdvertiseIntent::kNone,
+                                                std::memory_order_acq_rel);
+            window_ms = advertise_window_ms.load(std::memory_order_acquire);
+            if (!synchronized) {
+                skip_reason = "not_synchronized";
+            } else if (state == BleState::kFault) {
+                skip_reason = "fault";
+            } else if (connection_handle != kNoConnection) {
+                skip_reason = "connected";
+            }
         }
-        xSemaphoreGive(lock);
 
         if (skip_reason != nullptr) {
             if (intent != AdvertiseIntent::kNone) {
@@ -232,37 +269,39 @@ struct BleLink::Impl {
                                 &copied) != 0 || copied != packet_size) {
             return BLE_ATT_ERR_UNLIKELY;
         }
-        if (xSemaphoreTake(instance->lock, 0) != pdTRUE) {
-            return BLE_ATT_ERR_INSUFFICIENT_RES;
-        }
-        const companion::ProtocolStatus status =
-            instance->reassembler.Accept(packet.data(), copied);
         int result = 0;
         bool frame_queued = false;
-        if (status == companion::ProtocolStatus::kFrameComplete) {
-            if (instance->received_count == kReceivedQueueCapacity) {
-                instance->reassembler.Reset();
-                result = BLE_ATT_ERR_INSUFFICIENT_RES;
-            } else {
-                QueuedFrame& destination =
-                    instance->received[instance->received_write];
-                destination.size = instance->reassembler.Size();
-                destination.session_id = instance->session_id;
-                destination.received_at_ms = static_cast<uint64_t>(esp_timer_get_time() / 1000);
-                std::memcpy(destination.data.data(),
-                            instance->reassembler.Data(), destination.size);
-                destination.occupied = true;
-                instance->received_write =
-                    (instance->received_write + 1) % kReceivedQueueCapacity;
-                ++instance->received_count;
-                instance->reassembler.Reset();
-                frame_queued = true;
+        {
+            SemaphoreGuard guard(instance->lock, 0);
+            if (!guard.locked()) {
+                return BLE_ATT_ERR_INSUFFICIENT_RES;
             }
-        } else if (status != companion::ProtocolStatus::kFragmentAccepted) {
-            instance->reassembler.Reset();
-            result = BLE_ATT_ERR_VALUE_NOT_ALLOWED;
+            const companion::ProtocolStatus status =
+                instance->reassembler.Accept(packet.data(), copied);
+            if (status == companion::ProtocolStatus::kFrameComplete) {
+                if (instance->received_count == kReceivedQueueCapacity) {
+                    instance->reassembler.Reset();
+                    result = BLE_ATT_ERR_INSUFFICIENT_RES;
+                } else {
+                    QueuedFrame& destination =
+                        instance->received[instance->received_write];
+                    destination.size = instance->reassembler.Size();
+                    destination.session_id = instance->session_id;
+                    destination.received_at_ms = static_cast<uint64_t>(esp_timer_get_time() / 1000);
+                    std::memcpy(destination.data.data(),
+                                instance->reassembler.Data(), destination.size);
+                    destination.occupied = true;
+                    instance->received_write =
+                        (instance->received_write + 1) % kReceivedQueueCapacity;
+                    ++instance->received_count;
+                    instance->reassembler.Reset();
+                    frame_queued = true;
+                }
+            } else if (status != companion::ProtocolStatus::kFragmentAccepted) {
+                instance->reassembler.Reset();
+                result = BLE_ATT_ERR_VALUE_NOT_ALLOWED;
+            }
         }
-        xSemaphoreGive(instance->lock);
         if (frame_queued) xSemaphoreGive(instance->session_event);
         return result;
     }
@@ -274,10 +313,11 @@ struct BleLink::Impl {
 
     static void OnReset(int) {
         if (instance == nullptr) return;
-        xSemaphoreTake(instance->lock, portMAX_DELAY);
-        instance->synchronized = false;
-        instance->state = BleState::kFault;
-        xSemaphoreGive(instance->lock);
+        {
+            SemaphoreGuard guard(instance->lock);
+            instance->synchronized = false;
+            instance->state = BleState::kFault;
+        }
         xSemaphoreGive(instance->session_event);
         NOTE4_LOGE(kTag, "host_reset", "state=fault");
     }
@@ -291,12 +331,13 @@ struct BleLink::Impl {
             return;
         }
         bool start_pairing = false;
-        xSemaphoreTake(instance->lock, portMAX_DELAY);
-        instance->own_address_type = address_type;
-        instance->synchronized = true;
-        if (instance->state != BleState::kFault) instance->state = BleState::kIdle;
-        start_pairing = instance->pairing_requested;
-        xSemaphoreGive(instance->lock);
+        {
+            SemaphoreGuard guard(instance->lock);
+            instance->own_address_type = address_type;
+            instance->synchronized = true;
+            if (instance->state != BleState::kFault) instance->state = BleState::kIdle;
+            start_pairing = instance->pairing_requested;
+        }
         xSemaphoreGive(instance->session_event);
         instance->RequestAdvertise(start_pairing, kDefaultPairingWindowMs);
     }
@@ -308,24 +349,26 @@ struct BleLink::Impl {
                 if (event->connect.status != 0) {
                     NOTE4_LOGW(kTag, "connection_failed", "error=%d", event->connect.status);
                     bool pairing = false;
-                    xSemaphoreTake(instance->lock, portMAX_DELAY);
-                    pairing = instance->pairing_requested;
-                    xSemaphoreGive(instance->lock);
+                    {
+                        SemaphoreGuard guard(instance->lock);
+                        pairing = instance->pairing_requested;
+                    }
                     instance->RequestAdvertise(pairing, kDefaultPairingWindowMs);
                     return 0;
                 }
                 uint32_t session = 0;
                 bool pairing_authorized = false;
-                xSemaphoreTake(instance->lock, portMAX_DELAY);
-                ++instance->session_id;
-                if (instance->session_id == 0) ++instance->session_id;
-                session = instance->session_id;
-                instance->connection_handle = event->connect.conn_handle;
-                instance->state = BleState::kConnectedUnsecured;
-                instance->pairing_authorized = instance->pairing_requested;
-                pairing_authorized = instance->pairing_authorized;
-                instance->pairing_requested = false;
-                xSemaphoreGive(instance->lock);
+                {
+                    SemaphoreGuard guard(instance->lock);
+                    ++instance->session_id;
+                    if (instance->session_id == 0) ++instance->session_id;
+                    session = instance->session_id;
+                    instance->connection_handle = event->connect.conn_handle;
+                    instance->state = BleState::kConnectedUnsecured;
+                    instance->pairing_authorized = instance->pairing_requested;
+                    pairing_authorized = instance->pairing_authorized;
+                    instance->pairing_requested = false;
+                }
                 xSemaphoreGive(instance->session_event);
                 NOTE4_LOGI(kTag, "connected", "session=%lu", static_cast<unsigned long>(session));
                 if (!pairing_authorized &&
@@ -344,22 +387,23 @@ struct BleLink::Impl {
 
             case BLE_GAP_EVENT_DISCONNECT: {
                 uint32_t disconnected_session = 0;
-                xSemaphoreTake(instance->lock, portMAX_DELAY);
-                disconnected_session = instance->session_id;
-                instance->connection_handle = kNoConnection;
-                instance->subscribed = false;
-                instance->transmit_active = false;
-                instance->transmit_size = 0;
-                instance->reassembler.Reset();
-                instance->ClearReceivedQueue();
-                instance->state = BleState::kIdle;
-                instance->pairing_authorized = false;
-                instance->passkey = 0;
-                instance->passkey_pending = false;
-                instance->encrypted = false;
-                instance->authenticated = false;
-                instance->bonded = false;
-                xSemaphoreGive(instance->lock);
+                {
+                    SemaphoreGuard guard(instance->lock);
+                    disconnected_session = instance->session_id;
+                    instance->connection_handle = kNoConnection;
+                    instance->subscribed = false;
+                    instance->transmit_active = false;
+                    instance->transmit_size = 0;
+                    instance->reassembler.Reset();
+                    instance->ClearReceivedQueue();
+                    instance->state = BleState::kIdle;
+                    instance->pairing_authorized = false;
+                    instance->passkey = 0;
+                    instance->passkey_pending = false;
+                    instance->encrypted = false;
+                    instance->authenticated = false;
+                    instance->bonded = false;
+                }
                 xSemaphoreGive(instance->session_event);
                 NOTE4_LOGI(kTag, "disconnected", "session=%lu reason=%d",
                            static_cast<unsigned long>(disconnected_session),
@@ -370,14 +414,15 @@ struct BleLink::Impl {
 
             case BLE_GAP_EVENT_ADV_COMPLETE: {
                 bool pairing_expired = false;
-                xSemaphoreTake(instance->lock, portMAX_DELAY);
-                pairing_expired = instance->state == BleState::kPairing;
-                instance->pairing_requested = false;
-                if (instance->connection_handle == kNoConnection &&
-                    instance->state != BleState::kFault) {
-                    instance->state = BleState::kIdle;
+                {
+                    SemaphoreGuard guard(instance->lock);
+                    pairing_expired = instance->state == BleState::kPairing;
+                    instance->pairing_requested = false;
+                    if (instance->connection_handle == kNoConnection &&
+                        instance->state != BleState::kFault) {
+                        instance->state = BleState::kIdle;
+                    }
                 }
-                xSemaphoreGive(instance->lock);
                 if (pairing_expired) {
                     NOTE4_LOGI(kTag, "pairing_window_closed", "reason=expired");
                 }
@@ -394,18 +439,19 @@ struct BleLink::Impl {
                     descriptor.sec_state.authenticated &&
                     descriptor.sec_state.bonded;
                 uint32_t secure_session = 0;
-                xSemaphoreTake(instance->lock, portMAX_DELAY);
-                secure_session = instance->session_id;
-                instance->state = secure ? BleState::kConnectedSecured
-                                         : BleState::kConnectedUnsecured;
-                instance->encrypted = descriptor.sec_state.encrypted;
-                instance->authenticated = descriptor.sec_state.authenticated;
-                instance->bonded = descriptor.sec_state.bonded;
-                if (secure && instance->subscribed) {
-                    instance->state = BleState::kTransportReady;
+                {
+                    SemaphoreGuard guard(instance->lock);
+                    secure_session = instance->session_id;
+                    instance->state = secure ? BleState::kConnectedSecured
+                                             : BleState::kConnectedUnsecured;
+                    instance->encrypted = descriptor.sec_state.encrypted;
+                    instance->authenticated = descriptor.sec_state.authenticated;
+                    instance->bonded = descriptor.sec_state.bonded;
+                    if (secure && instance->subscribed) {
+                        instance->state = BleState::kTransportReady;
+                    }
+                    instance->pairing_authorized = false;
                 }
-                instance->pairing_authorized = false;
-                xSemaphoreGive(instance->lock);
                 xSemaphoreGive(instance->session_event);
                 NOTE4_LOGI(kTag, "security_complete", "session=%lu status=%d secure=%d",
                            static_cast<unsigned long>(secure_session), event->enc_change.status,
@@ -428,15 +474,16 @@ struct BleLink::Impl {
                         descriptor.sec_state.encrypted &&
                         descriptor.sec_state.authenticated &&
                         descriptor.sec_state.bonded;
-                    xSemaphoreTake(instance->lock, portMAX_DELAY);
-                    subscribe_session = instance->session_id;
-                    instance->subscribed = event->subscribe.cur_notify != 0;
-                    if (secure) {
-                        instance->state = instance->subscribed
-                            ? BleState::kTransportReady
-                            : BleState::kConnectedSecured;
+                    {
+                        SemaphoreGuard guard(instance->lock);
+                        subscribe_session = instance->session_id;
+                        instance->subscribed = event->subscribe.cur_notify != 0;
+                        if (secure) {
+                            instance->state = instance->subscribed
+                                ? BleState::kTransportReady
+                                : BleState::kConnectedSecured;
+                        }
                     }
-                    xSemaphoreGive(instance->lock);
                     xSemaphoreGive(instance->session_event);
                     NOTE4_LOGI(kTag, "notification_subscription",
                                "session=%lu enabled=%d secure=%d",
@@ -453,29 +500,29 @@ struct BleLink::Impl {
                     instance->PumpTransmit();
                 } else if (event->notify_tx.attr_handle ==
                            instance->notify_value_handle) {
-                    xSemaphoreTake(instance->lock, portMAX_DELAY);
+                    SemaphoreGuard guard(instance->lock);
                     instance->transmit_active = false;
                     instance->transmit_size = 0;
-                    xSemaphoreGive(instance->lock);
                 }
                 return 0;
 
-            case BLE_GAP_EVENT_MTU:
-                xSemaphoreTake(instance->lock, portMAX_DELAY);
+            case BLE_GAP_EVENT_MTU: {
+                SemaphoreGuard guard(instance->lock);
                 instance->transmit_packet_capacity =
                     std::max<std::size_t>(kMinimumPacketCapacity,
                                           event->mtu.value - 3U);
-                xSemaphoreGive(instance->lock);
                 return 0;
+            }
 
             case BLE_GAP_EVENT_PASSKEY_ACTION:
                 if (event->passkey.params.action == BLE_SM_IOACT_DISP) {
                     bool authorized = false;
-                    xSemaphoreTake(instance->lock, portMAX_DELAY);
-                    authorized = instance->pairing_authorized &&
-                        instance->connection_handle ==
-                            event->passkey.conn_handle;
-                    xSemaphoreGive(instance->lock);
+                    {
+                        SemaphoreGuard guard(instance->lock);
+                        authorized = instance->pairing_authorized &&
+                            instance->connection_handle ==
+                                event->passkey.conn_handle;
+                    }
                     if (!authorized) return BLE_HS_EAUTHEN;
                     NOTE4_LOGI(kTag, "pairing_challenge", "session=%lu method=display_only",
                                static_cast<unsigned long>(instance->session_id));
@@ -488,10 +535,11 @@ struct BleLink::Impl {
                         random_value = esp_random();
                     } while (random_value >= 1000000000U);
                     io.passkey = random_value % 1000000U;
-                    xSemaphoreTake(instance->lock, portMAX_DELAY);
-                    instance->passkey = io.passkey;
-                    instance->passkey_pending = true;
-                    xSemaphoreGive(instance->lock);
+                    {
+                        SemaphoreGuard guard(instance->lock);
+                        instance->passkey = io.passkey;
+                        instance->passkey_pending = true;
+                    }
                     return ble_sm_inject_io(event->passkey.conn_handle, &io);
                 }
                 return BLE_HS_EAUTHEN;
@@ -507,68 +555,64 @@ struct BleLink::Impl {
 
     int Advertise(bool pairing, int32_t pairing_window_ms) {
         if (advertise_mutex == nullptr) return BLE_HS_EBUSY;
-        xSemaphoreTake(advertise_mutex, portMAX_DELAY);
-        int result = 0;
-        do {
-            if (!synchronized || ble_gap_adv_active()) {
-                result = 0;
-                break;
-            }
-            ble_hs_adv_fields fields{};
-            fields.flags = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP;
-            fields.name = reinterpret_cast<uint8_t*>(
-                const_cast<char*>(kDeviceName));
-            fields.name_len = sizeof(kDeviceName) - 1;
-            fields.name_is_complete = 1;
-            if (telemetry_only) {
-                fields.svc_data_uuid16 = telemetry.data();
-                fields.svc_data_uuid16_len = telemetry.size();
-            }
-            result = ble_gap_adv_set_fields(&fields);
-            if (result != 0) {
-                NOTE4_LOGW(kTag, "advertising_failed", "step=fields error=%d", result);
-                break;
-            }
-            ble_hs_adv_fields response{};
-            response.uuids128 = telemetry_only ? nullptr : const_cast<ble_uuid128_t*>(&kServiceUuid);
-            response.num_uuids128 = telemetry_only ? 0 : 1;
-            response.uuids128_is_complete = 1;
-            result = ble_gap_adv_rsp_set_fields(&response);
-            if (result != 0) {
-                NOTE4_LOGW(kTag, "advertising_failed", "step=scan_response error=%d", result);
-                break;
-            }
-            // Reconnect advertising is intentionally non-pairable general
-            // discoverability: any central may connect, but encryption and
-            // bonding are required, and a new pairing only succeeds inside
-            // the local pairing window. This is not a whitelist/directed
-            // advertisement.
-            ble_gap_adv_params parameters{};
-            parameters.conn_mode = telemetry_only ? BLE_GAP_CONN_MODE_NON : BLE_GAP_CONN_MODE_UND;
-            parameters.disc_mode = BLE_GAP_DISC_MODE_GEN;
-            // Advertising intervals are in 0.625 ms units: pairing 160-240
-            // units (100-150 ms), reconnect 2560-3200 units (1.6-2.0 s).
-            parameters.itvl_min = pairing || telemetry_only ? 0x00a0 : 0x0a00;
-            parameters.itvl_max = pairing || telemetry_only ? 0x00f0 : 0x0c80;
-            const int32_t duration = telemetry_only ? 2000 : pairing ? pairing_window_ms
-                                             : kReconnectAdvertisingForever;
-            result = ble_gap_adv_start(own_address_type, nullptr, duration,
-                                       &parameters, GapEvent, nullptr);
-            if (result == 0) {
-                xSemaphoreTake(lock, portMAX_DELAY);
+        SemaphoreGuard adv_guard(advertise_mutex);
+        if (!synchronized || ble_gap_adv_active()) {
+            return 0;
+        }
+        ble_hs_adv_fields fields{};
+        fields.flags = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP;
+        fields.name = reinterpret_cast<uint8_t*>(
+            const_cast<char*>(kDeviceName));
+        fields.name_len = sizeof(kDeviceName) - 1;
+        fields.name_is_complete = 1;
+        if (telemetry_only) {
+            fields.svc_data_uuid16 = telemetry.data();
+            fields.svc_data_uuid16_len = telemetry.size();
+        }
+        int result = ble_gap_adv_set_fields(&fields);
+        if (result != 0) {
+            NOTE4_LOGW(kTag, "advertising_failed", "step=fields error=%d", result);
+            return result;
+        }
+        ble_hs_adv_fields response{};
+        response.uuids128 = telemetry_only ? nullptr : const_cast<ble_uuid128_t*>(&kServiceUuid);
+        response.num_uuids128 = telemetry_only ? 0 : 1;
+        response.uuids128_is_complete = 1;
+        result = ble_gap_adv_rsp_set_fields(&response);
+        if (result != 0) {
+            NOTE4_LOGW(kTag, "advertising_failed", "step=scan_response error=%d", result);
+            return result;
+        }
+        // Reconnect advertising is intentionally non-pairable general
+        // discoverability: any central may connect, but encryption and
+        // bonding are required, and a new pairing only succeeds inside
+        // the local pairing window. This is not a whitelist/directed
+        // advertisement.
+        ble_gap_adv_params parameters{};
+        parameters.conn_mode = telemetry_only ? BLE_GAP_CONN_MODE_NON : BLE_GAP_CONN_MODE_UND;
+        parameters.disc_mode = BLE_GAP_DISC_MODE_GEN;
+        // Advertising intervals are in 0.625 ms units: pairing 160-240
+        // units (100-150 ms), reconnect 2560-3200 units (1.6-2.0 s).
+        parameters.itvl_min = pairing || telemetry_only ? 0x00a0 : 0x0a00;
+        parameters.itvl_max = pairing || telemetry_only ? 0x00f0 : 0x0c80;
+        const int32_t duration = telemetry_only ? 2000 : pairing ? pairing_window_ms
+                                         : kReconnectAdvertisingForever;
+        result = ble_gap_adv_start(own_address_type, nullptr, duration,
+                                   &parameters, GapEvent, nullptr);
+        if (result == 0) {
+            {
+                SemaphoreGuard state_guard(lock);
                 state = pairing ? BleState::kPairing : BleState::kAdvertising;
-                xSemaphoreGive(lock);
-                NOTE4_LOGI(kTag, "advertising_started", "mode=%s duration_ms=%ld",
-                           note4::log::Token(telemetry_only ? "bthome"
-                                             : pairing      ? "pairing"
-                                                            : "reconnect")
-                               .c_str(),
-                           static_cast<long>(duration));
-            } else {
-                NOTE4_LOGW(kTag, "advertising_failed", "step=start error=%d", result);
             }
-        } while (false);
-        xSemaphoreGive(advertise_mutex);
+            NOTE4_LOGI(kTag, "advertising_started", "mode=%s duration_ms=%ld",
+                       note4::log::Token(telemetry_only ? "bthome"
+                                         : pairing      ? "pairing"
+                                                        : "reconnect")
+                           .c_str(),
+                       static_cast<long>(duration));
+        } else {
+            NOTE4_LOGW(kTag, "advertising_failed", "step=start error=%d", result);
+        }
         return result;
     }
 
@@ -577,43 +621,40 @@ struct BleLink::Impl {
         std::size_t packet_size = 0;
         uint16_t connection = kNoConnection;
         uint16_t attribute = 0;
-        xSemaphoreTake(lock, portMAX_DELAY);
-        if (!transmit_active) {
-            xSemaphoreGive(lock);
-            return false;
+        {
+            SemaphoreGuard guard(lock);
+            if (!transmit_active) {
+                return false;
+            }
+            const std::size_t count = companion::FragmentCount(
+                transmit_size, transmit_packet_capacity);
+            if (transmit_fragment >= count) {
+                transmit_active = false;
+                transmit_size = 0;
+                return true;
+            }
+            const auto status = companion::EncodeFragment(
+                transmit_frame.data(), transmit_size, transmit_frame_id,
+                transmit_fragment, transmit_packet_capacity, packet.data(),
+                packet.size(), &packet_size);
+            connection = connection_handle;
+            attribute = notify_value_handle;
+            if (status != companion::ProtocolStatus::kOk) {
+                transmit_active = false;
+                transmit_size = 0;
+                return false;
+            }
+            ++transmit_fragment;
         }
-        const std::size_t count = companion::FragmentCount(
-            transmit_size, transmit_packet_capacity);
-        if (transmit_fragment >= count) {
-            transmit_active = false;
-            transmit_size = 0;
-            xSemaphoreGive(lock);
-            return true;
-        }
-        const auto status = companion::EncodeFragment(
-            transmit_frame.data(), transmit_size, transmit_frame_id,
-            transmit_fragment, transmit_packet_capacity, packet.data(),
-            packet.size(), &packet_size);
-        connection = connection_handle;
-        attribute = notify_value_handle;
-        if (status != companion::ProtocolStatus::kOk) {
-            transmit_active = false;
-            transmit_size = 0;
-            xSemaphoreGive(lock);
-            return false;
-        }
-        ++transmit_fragment;
-        xSemaphoreGive(lock);
 
         os_mbuf* buffer = ble_hs_mbuf_from_flat(packet.data(), packet_size);
         const int result = buffer == nullptr
             ? BLE_HS_ENOMEM
             : ble_gatts_notify_custom(connection, attribute, buffer);
         if (result != 0) {
-            xSemaphoreTake(lock, portMAX_DELAY);
+            SemaphoreGuard guard(lock);
             transmit_active = false;
             transmit_size = 0;
-            xSemaphoreGive(lock);
             return false;
         }
         return true;

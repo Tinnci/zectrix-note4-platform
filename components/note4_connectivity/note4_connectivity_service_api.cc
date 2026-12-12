@@ -36,7 +36,8 @@ bool ConnectivityService::ReadSnapshot(ConnectivitySnapshot* output, bool wait) 
         impl_->peer_authorized.load() &&
         impl_->peer_authorized_session_id.load() == ble.session_id;
     if (impl_->resource_mutex != nullptr && impl_->resource_client != nullptr) {
-        if (xSemaphoreTake(impl_->resource_mutex, wait ? portMAX_DELAY : 0) != pdTRUE) return false;
+        SemaphoreGuard guard(impl_->resource_mutex, wait ? portMAX_DELAY : 0);
+        if (!guard.locked()) return false;
         snapshot.wifi_credentials_available = impl_->wifi_credentials_available;
         snapshot.user_policy = impl_->resource_conditions.user_policy;
         snapshot.resource_busy = impl_->resource_client->Busy();
@@ -62,7 +63,6 @@ bool ConnectivityService::ReadSnapshot(ConnectivitySnapshot* output, bool wait) 
         snapshot.sync_converged = snapshot.peer_authorized && snapshot.protocol_negotiated_local &&
             impl_->sync_session.Converged();
         snapshot.pending_durable_states = impl_->sync_engine.PendingDurableCount();
-        xSemaphoreGive(impl_->resource_mutex);
     }
     switch (ble.state) {
         case BleState::kIdle: snapshot.state = ConnectivityState::kIdle; break;
@@ -91,26 +91,26 @@ bool ConnectivityService::TakePairingPasskey(uint32_t* passkey) {
 void ConnectivityService::UpdatePower(
     const power::PowerSnapshot& power, companion::ProductPowerState state) {
     if (impl_ == nullptr || impl_->resource_mutex == nullptr) return;
-    xSemaphoreTake(impl_->resource_mutex, portMAX_DELAY);
-    impl_->resource_conditions.external_power = power.external_power_present;
-    impl_->resource_conditions.battery_percent = power.battery_valid && !power.battery_absent
-        ? power.battery_percent : 0;
-    impl_->resource_conditions.power_state = state;
-    xSemaphoreGive(impl_->resource_mutex);
+    {
+        SemaphoreGuard guard(impl_->resource_mutex);
+        impl_->resource_conditions.external_power = power.external_power_present;
+        impl_->resource_conditions.battery_percent = power.battery_valid && !power.battery_absent
+            ? power.battery_percent : 0;
+        impl_->resource_conditions.power_state = state;
+    }
     impl_->ble.WakeSessionWaiter();
 }
 
 ConnectivityResult ConnectivityService::SetUserPolicy(companion::UserConnectivityPolicy policy) {
     if (impl_ == nullptr || !impl_->initialized.load() ||
         policy > companion::UserConnectivityPolicy::kOffline) return ConnectivityResult::kInvalidState;
-    xSemaphoreTake(impl_->resource_mutex, portMAX_DELAY);
-    if (!impl_->initialized.load()) {
-        xSemaphoreGive(impl_->resource_mutex);
-        return ConnectivityResult::kInvalidState;
+    esp_err_t saved = ESP_FAIL;
+    {
+        SemaphoreGuard guard(impl_->resource_mutex);
+        if (!impl_->initialized.load()) return ConnectivityResult::kInvalidState;
+        saved = StoredConnectivitySettings(impl_->storage_service).SavePolicy(policy);
+        if (saved == ESP_OK) impl_->resource_conditions.user_policy = policy;
     }
-    const esp_err_t saved = StoredConnectivitySettings(impl_->storage_service).SavePolicy(policy);
-    if (saved == ESP_OK) impl_->resource_conditions.user_policy = policy;
-    xSemaphoreGive(impl_->resource_mutex);
     impl_->ble.WakeSessionWaiter();
     return saved == ESP_OK ? ConnectivityResult::kOk : ConnectivityResult::kUnavailable;
 }
@@ -120,21 +120,19 @@ ConnectivityResult ConnectivityService::ConfigureWifi(const WifiCredentials& cre
     if (impl_ == nullptr || !impl_->initialized.load() ||
         impl_->wifi_credentials == nullptr) return ConnectivityResult::kInvalidState;
     if (!ValidateWifiCredentials(credentials)) return ConnectivityResult::kInvalidState;
-    xSemaphoreTake(impl_->resource_mutex, portMAX_DELAY);
-    if (!impl_->initialized.load()) {
-        xSemaphoreGive(impl_->resource_mutex);
-        return ConnectivityResult::kInvalidState;
-    }
-    if (impl_->resource_client->WifiBusy() || (impl_->BookBusy())) {
-        xSemaphoreGive(impl_->resource_mutex);
-        return ConnectivityResult::kBusy;
-    }
-    const esp_err_t saved = impl_->wifi_credentials->Save(credentials);
-    if (saved == ESP_OK) impl_->wifi_credentials_available = true;
+    esp_err_t saved = ESP_FAIL;
+    {
+        SemaphoreGuard guard(impl_->resource_mutex);
+        if (!impl_->initialized.load()) return ConnectivityResult::kInvalidState;
+        if (impl_->resource_client->WifiBusy() || impl_->BookBusy()) {
+            return ConnectivityResult::kBusy;
+        }
+        saved = impl_->wifi_credentials->Save(credentials);
+        if (saved == ESP_OK) impl_->wifi_credentials_available = true;
 #if CONFIG_NOTE4_ENABLE_WIFI_HTTP
-    if (saved == ESP_OK) impl_->resource_conditions.wifi_credentials_available = true;
+        if (saved == ESP_OK) impl_->resource_conditions.wifi_credentials_available = true;
 #endif
-    xSemaphoreGive(impl_->resource_mutex);
+    }
     impl_->ble.WakeSessionWaiter();
     return saved == ESP_OK ? ConnectivityResult::kOk : ConnectivityResult::kUnavailable;
 }
@@ -150,22 +148,20 @@ ConnectivityResult ConnectivityService::ClearWifiConfiguration() {
     if (impl_ == nullptr || !impl_->initialized.load() || impl_->wifi_credentials == nullptr) {
         return ConnectivityResult::kInvalidState;
     }
-    xSemaphoreTake(impl_->resource_mutex, portMAX_DELAY);
-    if (!impl_->initialized.load()) {
-        xSemaphoreGive(impl_->resource_mutex);
-        return ConnectivityResult::kInvalidState;
+    bool cleared = false;
+    {
+        SemaphoreGuard guard(impl_->resource_mutex);
+        if (!impl_->initialized.load()) return ConnectivityResult::kInvalidState;
+        if (impl_->resource_client->WifiBusy() || impl_->BookBusy()) {
+            return ConnectivityResult::kBusy;
+        }
+        const esp_err_t erased = impl_->wifi_credentials->Erase();
+        cleared = erased == ESP_OK || erased == ESP_ERR_NOT_FOUND;
+        if (cleared) {
+            impl_->wifi_credentials_available = false;
+            impl_->resource_conditions.wifi_credentials_available = false;
+        }
     }
-    if (impl_->resource_client->WifiBusy() || impl_->BookBusy()) {
-        xSemaphoreGive(impl_->resource_mutex);
-        return ConnectivityResult::kBusy;
-    }
-    const esp_err_t erased = impl_->wifi_credentials->Erase();
-    const bool cleared = erased == ESP_OK || erased == ESP_ERR_NOT_FOUND;
-    if (cleared) {
-        impl_->wifi_credentials_available = false;
-        impl_->resource_conditions.wifi_credentials_available = false;
-    }
-    xSemaphoreGive(impl_->resource_mutex);
     impl_->ble.WakeSessionWaiter();
     return cleared ? ConnectivityResult::kOk : ConnectivityResult::kUnavailable;
 #else
@@ -248,27 +244,25 @@ ConnectivityResult ConnectivityService::RequestResource(
         request.timeout_ms > companion::kResourceMaximumTimeoutMs) {
         return ConnectivityResult::kInvalidState;
     }
-    xSemaphoreTake(impl_->resource_mutex, portMAX_DELAY);
-    if (!impl_->initialized.load()) {
-        xSemaphoreGive(impl_->resource_mutex);
-        return ConnectivityResult::kInvalidState;
+    bool accepted = false;
+    {
+        SemaphoreGuard guard(impl_->resource_mutex);
+        if (!impl_->initialized.load()) return ConnectivityResult::kInvalidState;
+        if (impl_->BookBusy()) return ConnectivityResult::kBusy;
+        uint32_t request_id = esp_random();
+        if (request_id == 0) request_id = 1;
+        accepted = impl_->resource_client->Begin(
+            request_id, request, Impl::MonotonicMilliseconds());
     }
-    if (impl_->BookBusy()) {
-        xSemaphoreGive(impl_->resource_mutex);
-        return ConnectivityResult::kBusy;
-    }
-    uint32_t request_id = esp_random();
-    if (request_id == 0) request_id = 1;
-    const bool accepted = impl_->resource_client->Begin(
-        request_id, request, Impl::MonotonicMilliseconds());
-    xSemaphoreGive(impl_->resource_mutex);
     impl_->ble.WakeSessionWaiter();
     return accepted ? ConnectivityResult::kOk : ConnectivityResult::kBusy;
 }
 
 bool ConnectivityService::TakeClockSample(companion::ClockSample* sample) {
     if (!sample || !impl_ || !impl_->initialized.load() || impl_->stop_session_task.load() ||
-        !impl_->resource_mutex || xSemaphoreTake(impl_->resource_mutex, 0) != pdTRUE) return false;
+        !impl_->resource_mutex) return false;
+    SemaphoreGuard guard(impl_->resource_mutex, 0);
+    if (!guard.locked()) return false;
     bool received = false;
     const auto link = impl_->ble.Snapshot();
     const bool current = impl_->ble.WithCurrentTransportSession(link.session_id, [&]() {
@@ -278,17 +272,16 @@ bool ConnectivityService::TakeClockSample(companion::ClockSample* sample) {
             static_cast<uint64_t>(esp_timer_get_time() / 1000), sample);
     });
     if (!current) impl_->clock_mailbox.Clear();
-    xSemaphoreGive(impl_->resource_mutex);
     return received;
 }
 
 bool ConnectivityService::TakeNetworkClockSample(time::TimeSample* sample) {
 #if CONFIG_NOTE4_ENABLE_WIFI_HTTP
     if (!sample || !impl_ || !impl_->initialized.load() || impl_->stop_session_task.load() ||
-        !impl_->resource_mutex || xSemaphoreTake(impl_->resource_mutex, 0) != pdTRUE) return false;
-    const bool received = impl_->wifi_driver.TakeClockSample(sample);
-    xSemaphoreGive(impl_->resource_mutex);
-    return received;
+        !impl_->resource_mutex) return false;
+    SemaphoreGuard guard(impl_->resource_mutex, 0);
+    if (!guard.locked()) return false;
+    return impl_->wifi_driver.TakeClockSample(sample);
 #else
     (void)sample;
     return false;
@@ -298,9 +291,11 @@ bool ConnectivityService::TakeNetworkClockSample(time::TimeSample* sample) {
 bool ConnectivityService::TakeResourceResponse(ResourceResponse* response) {
     if (impl_ == nullptr || response == nullptr ||
         impl_->resource_mutex == nullptr || impl_->resource_client == nullptr) return false;
-    xSemaphoreTake(impl_->resource_mutex, portMAX_DELAY);
-    const bool received = impl_->resource_client->TakeResponse(response);
-    xSemaphoreGive(impl_->resource_mutex);
+    bool received = false;
+    {
+        SemaphoreGuard guard(impl_->resource_mutex);
+        received = impl_->resource_client->TakeResponse(response);
+    }
     if (received) impl_->ble.WakeSessionWaiter();
     return received;
 }
@@ -309,67 +304,69 @@ bool ConnectivityService::TakeResourceResponse(ResourceResponse* response) {
 ConnectivityResult ConnectivityService::StartBookTransfer(BookTransferMode mode) {
     if (!impl_ || !impl_->initialized.load() || !impl_->resource_mutex || !impl_->storage_service ||
         (mode != BookTransferMode::Hotspot && mode != BookTransferMode::Station)) return ConnectivityResult::kInvalidState;
-    xSemaphoreTake(impl_->resource_mutex, portMAX_DELAY);
-    auto finish = [this](ConnectivityResult result) {
-        xSemaphoreGive(impl_->resource_mutex);
-        impl_->ble.WakeSessionWaiter();
-        return result;
-    };
-    if (!impl_->initialized.load()) return finish(ConnectivityResult::kInvalidState);
-    if (impl_->BookBusy()) return finish(ConnectivityResult::kBusy);
-    impl_->book_status = {};
-    impl_->book_status.mode = mode;
-    auto fail = [&](BookTransferError error) {
-        impl_->book_status.state = BookTransferState::Failed;
-        impl_->book_status.error = error;
-        return finish(ConnectivityResult::kUnavailable);
-    };
-    if (impl_->resource_client->Busy()) return fail(BookTransferError::Busy);
-    if (!BookPowerAllowed(impl_->resource_conditions)) return fail(BookTransferError::Power);
-    if (!BookPolicyAllowed(impl_->resource_conditions)) return fail(BookTransferError::Policy);
-    if (!impl_->book_share) impl_->book_share.reset(new (std::nothrow) BookShare);
-    if (!impl_->book_share) return fail(BookTransferError::Server);
-    WifiCredentials credentials;
-    if (mode == BookTransferMode::Station &&
-        impl_->wifi_credentials->Load(&credentials) != WifiCredentialResult::kAvailable) return fail(BookTransferError::Credentials);
-    storage::BookStorage* books = nullptr;
-    if (impl_->storage_service->BeginBookManagement(&books) != ESP_OK) {
-        ClearWifiCredentials(&credentials);
-        return fail(BookTransferError::Storage);
+    ConnectivityResult result = ConnectivityResult::kOk;
+    {
+        SemaphoreGuard guard(impl_->resource_mutex);
+        auto fail = [&](BookTransferError error) {
+            impl_->book_status.state = BookTransferState::Failed;
+            impl_->book_status.error = error;
+            return ConnectivityResult::kUnavailable;
+        };
+        result = [&]() -> ConnectivityResult {
+            if (!impl_->initialized.load()) return ConnectivityResult::kInvalidState;
+            if (impl_->BookBusy()) return ConnectivityResult::kBusy;
+            impl_->book_status = {};
+            impl_->book_status.mode = mode;
+            if (impl_->resource_client->Busy()) return fail(BookTransferError::Busy);
+            if (!BookPowerAllowed(impl_->resource_conditions)) return fail(BookTransferError::Power);
+            if (!BookPolicyAllowed(impl_->resource_conditions)) return fail(BookTransferError::Policy);
+            if (!impl_->book_share) impl_->book_share.reset(new (std::nothrow) BookShare);
+            if (!impl_->book_share) return fail(BookTransferError::Server);
+            WifiCredentials credentials;
+            if (mode == BookTransferMode::Station &&
+                impl_->wifi_credentials->Load(&credentials) != WifiCredentialResult::kAvailable) return fail(BookTransferError::Credentials);
+            storage::BookStorage* books = nullptr;
+            if (impl_->storage_service->BeginBookManagement(&books) != ESP_OK) {
+                ClearWifiCredentials(&credentials);
+                return fail(BookTransferError::Storage);
+            }
+            std::array<char, 13> code{};
+            constexpr char alphabet[] = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+            for (std::size_t i = 0; i < code.size() - 1; ++i) code[i] = alphabet[esp_random() % (sizeof(alphabet) - 1)];
+            if (mode == BookTransferMode::Hotspot) {
+                std::snprintf(credentials.ssid.data(), credentials.ssid.size(), "NOTE4-%04X", static_cast<unsigned>(esp_random() & 0xffff));
+                std::strcpy(credentials.passphrase.data(), code.data());
+            }
+            const bool started = impl_->book_share->transfer.Begin(*books, mode, credentials, code.data(), Impl::MonotonicMilliseconds());
+            ClearWifiCredentials(&credentials);
+            code.fill(0);
+            if (!started) { books->EndManagement(); return fail(BookTransferError::Server); }
+            impl_->book_status = impl_->book_share->transfer.Snapshot();
+            impl_->UpdateRadio(Impl::MonotonicMilliseconds());
+            return ConnectivityResult::kOk;
+        }();
     }
-    std::array<char, 13> code{};
-    constexpr char alphabet[] = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-    for (std::size_t i = 0; i < code.size() - 1; ++i) code[i] = alphabet[esp_random() % (sizeof(alphabet) - 1)];
-    if (mode == BookTransferMode::Hotspot) {
-        std::snprintf(credentials.ssid.data(), credentials.ssid.size(), "NOTE4-%04X", static_cast<unsigned>(esp_random() & 0xffff));
-        std::strcpy(credentials.passphrase.data(), code.data());
-    }
-    const bool started = impl_->book_share->transfer.Begin(*books, mode, credentials, code.data(), Impl::MonotonicMilliseconds());
-    ClearWifiCredentials(&credentials);
-    code.fill(0);
-    if (!started) { books->EndManagement(); return fail(BookTransferError::Server); }
-    impl_->book_status = impl_->book_share->transfer.Snapshot();
-    impl_->UpdateRadio(Impl::MonotonicMilliseconds());
-    return finish(ConnectivityResult::kOk);
+    impl_->ble.WakeSessionWaiter();
+    return result;
 }
 
 ConnectivityResult ConnectivityService::StopBookTransfer() {
     if (!impl_ || !impl_->resource_mutex) return ConnectivityResult::kOk;
-    xSemaphoreTake(impl_->resource_mutex, portMAX_DELAY);
-    const bool stopped = !impl_->book_share || impl_->book_share->transfer.Stop();
-    if (impl_->book_share) impl_->book_status = impl_->book_share->transfer.Snapshot();
-    if (impl_->resource_client) impl_->UpdateRadio(Impl::MonotonicMilliseconds());
-    xSemaphoreGive(impl_->resource_mutex);
+    bool stopped = false;
+    {
+        SemaphoreGuard guard(impl_->resource_mutex);
+        stopped = !impl_->book_share || impl_->book_share->transfer.Stop();
+        if (impl_->book_share) impl_->book_status = impl_->book_share->transfer.Snapshot();
+        if (impl_->resource_client) impl_->UpdateRadio(Impl::MonotonicMilliseconds());
+    }
     impl_->ble.WakeSessionWaiter();
     return stopped ? ConnectivityResult::kOk : ConnectivityResult::kTransportError;
 }
 
 BookTransferSnapshot ConnectivityService::BookTransferStatus() const {
     if (!impl_ || !impl_->resource_mutex) return {};
-    xSemaphoreTake(impl_->resource_mutex, portMAX_DELAY);
-    const auto status = impl_->book_status;
-    xSemaphoreGive(impl_->resource_mutex);
-    return status;
+    SemaphoreGuard guard(impl_->resource_mutex);
+    return impl_->book_status;
 }
 
 #else
@@ -385,9 +382,11 @@ companion::SyncStatus ConnectivityService::PutDurableState(
     if (impl_ == nullptr || !impl_->initialized.load() || impl_->resource_mutex == nullptr) {
         return companion::SyncStatus::kNotInitialized;
     }
-    xSemaphoreTake(impl_->resource_mutex, portMAX_DELAY);
-    const auto status = impl_->sync_engine.PutDurableState(key, revision, value, size);
-    xSemaphoreGive(impl_->resource_mutex);
+    companion::SyncStatus status = companion::SyncStatus::kNotInitialized;
+    {
+        SemaphoreGuard guard(impl_->resource_mutex);
+        status = impl_->sync_engine.PutDurableState(key, revision, value, size);
+    }
     if (status == companion::SyncStatus::kOk) impl_->ble.WakeSessionWaiter();
     return status;
 }
@@ -398,7 +397,7 @@ companion::SyncStatus ConnectivityService::ReadDurableState(
         return companion::SyncStatus::kNotInitialized;
     }
     if (revision == nullptr || size == nullptr || value == nullptr) return companion::SyncStatus::kInvalidArgument;
-    xSemaphoreTake(impl_->resource_mutex, portMAX_DELAY);
+    SemaphoreGuard guard(impl_->resource_mutex);
     companion::DurableStateView state{};
     auto status = impl_->sync_engine.ReadIncomingState(key, &state);
     if (status == companion::SyncStatus::kOk) {
@@ -409,7 +408,6 @@ companion::SyncStatus ConnectivityService::ReadDurableState(
         }
         *size = state.value_size;
     }
-    xSemaphoreGive(impl_->resource_mutex);
     return status;
 }
 

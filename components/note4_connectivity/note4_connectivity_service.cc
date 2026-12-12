@@ -20,18 +20,7 @@ ConnectivityResult ConnectivityService::Create(ConnectivityService** output) {
 ConnectivityService::~ConnectivityService() {
     Stop();
     if (impl_ != nullptr) {
-        if (impl_->clear_bonds_done != nullptr) {
-            vSemaphoreDelete(impl_->clear_bonds_done);
-            impl_->clear_bonds_done = nullptr;
-        }
-        if (impl_->clear_bonds_mutex != nullptr) {
-            vSemaphoreDelete(impl_->clear_bonds_mutex);
-            impl_->clear_bonds_mutex = nullptr;
-        }
-        if (impl_->resource_mutex != nullptr) {
-            vSemaphoreDelete(impl_->resource_mutex);
-            impl_->resource_mutex = nullptr;
-        }
+        impl_->ReleasePrimitives();
     }
     delete impl_;
 }
@@ -39,16 +28,12 @@ ConnectivityService::~ConnectivityService() {
 ConnectivityResult ConnectivityService::Stop() {
     if (impl_ == nullptr) return ConnectivityResult::kOk;
     // Serialize with a bond-removal caller before stopping its session owner.
-    if (impl_->clear_bonds_mutex != nullptr) {
-        xSemaphoreTake(impl_->clear_bonds_mutex, portMAX_DELAY);
+    {
+        SemaphoreGuard bonds_guard(impl_->clear_bonds_mutex);
+        SemaphoreGuard resource_guard(impl_->resource_mutex);
+        impl_->initialized.store(false);
+        impl_->stop_session_task.store(true);
     }
-    if (impl_->resource_mutex != nullptr) {
-        xSemaphoreTake(impl_->resource_mutex, portMAX_DELAY);
-    }
-    impl_->initialized.store(false);
-    impl_->stop_session_task.store(true);
-    if (impl_->resource_mutex != nullptr) xSemaphoreGive(impl_->resource_mutex);
-    if (impl_->clear_bonds_mutex != nullptr) xSemaphoreGive(impl_->clear_bonds_mutex);
     if (impl_->nfc_service != nullptr) impl_->nfc_service->SetEventCallback(nullptr);
     impl_->ble.WakeSessionWaiter();
     if (impl_->session_task_done != nullptr) {
@@ -131,59 +116,28 @@ ConnectivityResult ConnectivityService::Initialize() {
         }
     }
 
+    auto rollback_startup = [this]() {
+        impl_->ReleasePrimitives();
+        impl_->ble.Stop();
+        if (impl_->nfc_service != nullptr) {
+            impl_->nfc_service->SetEventCallback(nullptr);
+        }
+        return ConnectivityResult::kUnavailable;
+    };
+
     impl_->clear_bonds_mutex = xSemaphoreCreateMutex();
     impl_->clear_bonds_done = xSemaphoreCreateBinary();
     impl_->resource_mutex = xSemaphoreCreateMutex();
-    if (impl_->clear_bonds_mutex == nullptr ||
-        impl_->clear_bonds_done == nullptr || impl_->resource_mutex == nullptr) {
-        if (impl_->clear_bonds_mutex != nullptr) {
-            vSemaphoreDelete(impl_->clear_bonds_mutex);
-            impl_->clear_bonds_mutex = nullptr;
-        }
-        if (impl_->clear_bonds_done != nullptr) {
-            vSemaphoreDelete(impl_->clear_bonds_done);
-            impl_->clear_bonds_done = nullptr;
-        }
-        if (impl_->resource_mutex != nullptr) {
-            vSemaphoreDelete(impl_->resource_mutex);
-            impl_->resource_mutex = nullptr;
-        }
-        impl_->ble.Stop();
-        if (impl_->nfc_service != nullptr) {
-            impl_->nfc_service->SetEventCallback(nullptr);
-        }
-        return ConnectivityResult::kUnavailable;
-    }
-
     impl_->session_task_done = xSemaphoreCreateBinary();
-    if (impl_->session_task_done == nullptr) {
-        vSemaphoreDelete(impl_->clear_bonds_mutex);
-        vSemaphoreDelete(impl_->clear_bonds_done);
-        impl_->clear_bonds_mutex = nullptr;
-        impl_->clear_bonds_done = nullptr;
-        vSemaphoreDelete(impl_->resource_mutex);
-        impl_->resource_mutex = nullptr;
-        impl_->ble.Stop();
-        if (impl_->nfc_service != nullptr) {
-            impl_->nfc_service->SetEventCallback(nullptr);
-        }
-        return ConnectivityResult::kUnavailable;
+    if (impl_->clear_bonds_mutex == nullptr ||
+        impl_->clear_bonds_done == nullptr ||
+        impl_->resource_mutex == nullptr ||
+        impl_->session_task_done == nullptr) {
+        return rollback_startup();
     }
     if (xTaskCreate(&Impl::SessionTask, "note4_session", 8192, impl_, 4,
                     nullptr) != pdPASS) {
-        vSemaphoreDelete(impl_->session_task_done);
-        impl_->session_task_done = nullptr;
-        vSemaphoreDelete(impl_->clear_bonds_mutex);
-        vSemaphoreDelete(impl_->clear_bonds_done);
-        impl_->clear_bonds_mutex = nullptr;
-        impl_->clear_bonds_done = nullptr;
-        vSemaphoreDelete(impl_->resource_mutex);
-        impl_->resource_mutex = nullptr;
-        impl_->ble.Stop();
-        if (impl_->nfc_service != nullptr) {
-            impl_->nfc_service->SetEventCallback(nullptr);
-        }
-        return ConnectivityResult::kUnavailable;
+        return rollback_startup();
     }
 
     impl_->initialized.store(true);
@@ -205,18 +159,14 @@ ConnectivityResult ConnectivityService::ClearPeerBonds() {
         impl_->clear_bonds_done == nullptr) {
         return ConnectivityResult::kUnavailable;
     }
-    xSemaphoreTake(impl_->clear_bonds_mutex, portMAX_DELAY);
+    SemaphoreGuard guard(impl_->clear_bonds_mutex);
     if (!impl_->initialized.load()) {
-        xSemaphoreGive(impl_->clear_bonds_mutex);
         return ConnectivityResult::kInvalidState;
     }
     impl_->clear_bonds_requested.store(true, std::memory_order_release);
     impl_->ble.WakeSessionWaiter();
     xSemaphoreTake(impl_->clear_bonds_done, portMAX_DELAY);
-    const ConnectivityResult result =
-        impl_->clear_bonds_result.load(std::memory_order_acquire);
-    xSemaphoreGive(impl_->clear_bonds_mutex);
-    return result;
+    return impl_->clear_bonds_result.load(std::memory_order_acquire);
 }
 
 ConnectivityState ConnectivityService::State() const {

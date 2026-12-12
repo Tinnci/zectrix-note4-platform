@@ -109,6 +109,30 @@ inline bool ConstantTimeEqual(const uint8_t* first, const uint8_t* second,
     return difference == 0;
 }
 
+class SemaphoreGuard {
+public:
+    explicit SemaphoreGuard(SemaphoreHandle_t semaphore,
+                            TickType_t timeout = portMAX_DELAY)
+        : semaphore_(semaphore) {
+        locked_ = semaphore_ != nullptr &&
+                  xSemaphoreTake(semaphore_, timeout) == pdTRUE;
+    }
+    ~SemaphoreGuard() {
+        if (locked_) {
+            xSemaphoreGive(semaphore_);
+        }
+    }
+
+    SemaphoreGuard(const SemaphoreGuard&) = delete;
+    SemaphoreGuard& operator=(const SemaphoreGuard&) = delete;
+
+    bool locked() const { return locked_; }
+
+private:
+    SemaphoreHandle_t semaphore_ = nullptr;
+    bool locked_ = false;
+};
+
 inline void LogEnrollmentRejection(const char* reason, uint32_t session_id) {
     NOTE4_LOGW(kTag, "enrollment_proof_rejected", "session=%lu reason=%s",
                static_cast<unsigned long>(session_id), note4::log::Token(reason).c_str());
@@ -252,6 +276,19 @@ struct ConnectivityService::Impl : PhoneResourceSender, companion::SyncStore,
         }
     }
 
+    void ReleasePrimitives() {
+        auto destroy = [](SemaphoreHandle_t& handle) {
+            if (handle != nullptr) {
+                vSemaphoreDelete(handle);
+                handle = nullptr;
+            }
+        };
+        destroy(session_task_done);
+        destroy(clear_bonds_done);
+        destroy(clear_bonds_mutex);
+        destroy(resource_mutex);
+    }
+
     // Runs in the session task only. ClearPeerBonds() submits the request
     // through clear_bonds_requested and blocks on clear_bonds_done so that
     // bootstrap/identity state is only ever mutated by the session owner.
@@ -263,33 +300,34 @@ struct ConnectivityService::Impl : PhoneResourceSender, companion::SyncStore,
         if (result == ConnectivityResult::kOk) {
             peer_authorized.store(false, std::memory_order_release);
             peer_authorized_session_id.store(0, std::memory_order_release);
-            xSemaphoreTake(resource_mutex, portMAX_DELAY);
-            clock_mailbox.Clear();
-            sync_session.Disconnect();
-            if (storage_service != nullptr &&
-                storage_service->IsInitialized()) {
-                // Forget durable state before allowing a different identity.
-                esp_err_t erased = storage_service->Erase(kSyncStateKey);
-                if (erased == ESP_OK || erased == ESP_ERR_NOT_FOUND) {
-                    if (sync_engine.Initialize(*this) == companion::SyncStatus::kOk) {
-                        erased = storage_service->Erase(kCompanionIdentityKey);
-                    } else erased = ESP_FAIL;
+            {
+                SemaphoreGuard guard(resource_mutex);
+                clock_mailbox.Clear();
+                sync_session.Disconnect();
+                if (storage_service != nullptr &&
+                    storage_service->IsInitialized()) {
+                    // Forget durable state before allowing a different identity.
+                    esp_err_t erased = storage_service->Erase(kSyncStateKey);
+                    if (erased == ESP_OK || erased == ESP_ERR_NOT_FOUND) {
+                        if (sync_engine.Initialize(*this) == companion::SyncStatus::kOk) {
+                            erased = storage_service->Erase(kCompanionIdentityKey);
+                        } else erased = ESP_FAIL;
+                    }
+                    if (erased != ESP_OK && erased != ESP_ERR_NOT_FOUND) {
+                        result = ConnectivityResult::kTransportError;
+                        NOTE4_LOGW(kTag, "companion_reset_failed", "reason=%s",
+                                   note4::log::Token(esp_err_to_name(erased)).c_str());
+                    } else {
+                        stored_companion_id_valid = false;
+                        stored_companion_id.fill(0);
+                    }
+                } else result = ConnectivityResult::kUnavailable;
+                if (bootstrap != nullptr) bootstrap->Cancel();
+                enrollment_publisher.Reset();
+                if (resource_client != nullptr) {
+                    resource_client->PhoneDisconnected(MonotonicMilliseconds());
                 }
-                if (erased != ESP_OK && erased != ESP_ERR_NOT_FOUND) {
-                    result = ConnectivityResult::kTransportError;
-                    NOTE4_LOGW(kTag, "companion_reset_failed", "reason=%s",
-                               note4::log::Token(esp_err_to_name(erased)).c_str());
-                } else {
-                    stored_companion_id_valid = false;
-                    stored_companion_id.fill(0);
-                }
-            } else result = ConnectivityResult::kUnavailable;
-            if (bootstrap != nullptr) bootstrap->Cancel();
-            enrollment_publisher.Reset();
-            if (resource_client != nullptr) {
-                resource_client->PhoneDisconnected(MonotonicMilliseconds());
             }
-            xSemaphoreGive(resource_mutex);
         }
         clear_bonds_result.store(result, std::memory_order_release);
         xSemaphoreGive(clear_bonds_done);
@@ -354,20 +392,24 @@ struct ConnectivityService::Impl : PhoneResourceSender, companion::SyncStore,
         companion::ClockSample clock{};
     };
 
-    HelloAckDecision ProcessHelloPayload(uint32_t session_id,
-                                         const BleSnapshot& link,
-                                         const companion::FrameView& frame) {
-        HelloAckDecision decision{};
+    struct ParsedHelloFields {
         bool has_proof = false;
         bool has_identity = false;
         bool has_cursors = false;
-        bool clock_seen = false;
+        bool has_clock = false;
         companion::SyncCursors peer_cursors{};
+        companion::ClockSample clock{};
         uint32_t proof_generation = 0;
-        uint8_t proof_token[16] = {};
-        uint8_t proof_companion_id[16] = {};
-        uint8_t identity_companion_id[16] = {};
+        std::array<uint8_t, 16> proof_token{};
+        std::array<uint8_t, 16> proof_companion_id{};
+        std::array<uint8_t, 16> identity_companion_id{};
+    };
 
+    static bool ParseHelloFields(uint32_t session_id,
+                                 const companion::FrameView& frame,
+                                 ParsedHelloFields* parsed,
+                                 HelloAckDecision* decision) {
+        bool clock_seen = false;
         companion::TlvReader reader(frame.payload, frame.payload_size);
         companion::TlvField field{};
         bool present = false;
@@ -375,175 +417,231 @@ struct ConnectivityService::Impl : PhoneResourceSender, companion::SyncStore,
             const companion::ProtocolStatus status = reader.Next(&field, &present);
             if (status != companion::ProtocolStatus::kOk) {
                 LogEnrollmentRejection("malformed_tlv", session_id);
-                decision.status = companion::kHelloAckStatusRejected;
-                decision.error_reason = kEnrollmentErrorMalformedProof;
-                return decision;
+                decision->status = companion::kHelloAckStatusRejected;
+                decision->error_reason = kEnrollmentErrorMalformedProof;
+                return false;
             }
             if (!present) break;
             if (field.type == companion::kHelloEnrollmentProofType) {
-                if (has_proof) {
+                if (parsed->has_proof) {
                     LogEnrollmentRejection("duplicate_proof", session_id);
-                    decision.status = companion::kHelloAckStatusRejected;
-                    decision.error_reason = kEnrollmentErrorDuplicateField;
-                    return decision;
+                    decision->status = companion::kHelloAckStatusRejected;
+                    decision->error_reason = kEnrollmentErrorDuplicateField;
+                    return false;
                 }
-                has_proof = true;
+                parsed->has_proof = true;
                 if (companion::DecodeEnrollmentProofValue(
-                        field.value, field.value_size, &proof_generation,
-                        proof_token, proof_companion_id) !=
+                        field.value, field.value_size, &parsed->proof_generation,
+                        parsed->proof_token.data(),
+                        parsed->proof_companion_id.data()) !=
                         companion::ProtocolStatus::kOk ||
-                    IsAllZero(proof_companion_id, sizeof(proof_companion_id))) {
+                    IsAllZero(parsed->proof_companion_id.data(),
+                              parsed->proof_companion_id.size())) {
                     LogEnrollmentRejection("malformed_proof", session_id);
-                    decision.status = companion::kHelloAckStatusRejected;
-                    decision.error_reason = kEnrollmentErrorMalformedProof;
-                    return decision;
+                    decision->status = companion::kHelloAckStatusRejected;
+                    decision->error_reason = kEnrollmentErrorMalformedProof;
+                    return false;
                 }
             } else if (field.type == companion::kHelloCompanionIdentityType) {
-                if (has_identity) {
+                if (parsed->has_identity) {
                     LogEnrollmentRejection("duplicate_identity", session_id);
-                    decision.status = companion::kHelloAckStatusRejected;
-                    decision.error_reason = kEnrollmentErrorDuplicateField;
-                    return decision;
+                    decision->status = companion::kHelloAckStatusRejected;
+                    decision->error_reason = kEnrollmentErrorDuplicateField;
+                    return false;
                 }
-                has_identity = true;
+                parsed->has_identity = true;
                 if (companion::DecodeCompanionIdentityValue(
                         field.value, field.value_size,
-                        identity_companion_id) !=
+                        parsed->identity_companion_id.data()) !=
                         companion::ProtocolStatus::kOk ||
-                    IsAllZero(identity_companion_id,
-                              sizeof(identity_companion_id))) {
+                    IsAllZero(parsed->identity_companion_id.data(),
+                              parsed->identity_companion_id.size())) {
                     LogEnrollmentRejection("malformed_identity", session_id);
-                    decision.status = companion::kHelloAckStatusRejected;
-                    decision.error_reason = kEnrollmentErrorMalformedProof;
-                    return decision;
+                    decision->status = companion::kHelloAckStatusRejected;
+                    decision->error_reason = kEnrollmentErrorMalformedProof;
+                    return false;
                 }
             } else if (field.type == companion::kHelloSyncCursorsType) {
-                if (has_cursors || companion::DecodeSyncCursors(
-                        field.value, field.value_size, &peer_cursors) != companion::ProtocolStatus::kOk) {
-                    decision.status = companion::kHelloAckStatusRejected;
-                    decision.error_reason = kEnrollmentErrorSyncCursors;
-                    return decision;
+                if (parsed->has_cursors ||
+                    companion::DecodeSyncCursors(
+                        field.value, field.value_size, &parsed->peer_cursors) !=
+                        companion::ProtocolStatus::kOk) {
+                    decision->status = companion::kHelloAckStatusRejected;
+                    decision->error_reason = kEnrollmentErrorSyncCursors;
+                    return false;
                 }
-                has_cursors = true;
+                parsed->has_cursors = true;
             } else if (field.type == companion::kHelloClockSampleType) {
-                decision.has_clock = !clock_seen && companion::DecodeClockSampleValue(
-                    field.value, field.value_size, &decision.clock) == companion::ProtocolStatus::kOk;
+                parsed->has_clock =
+                    !clock_seen &&
+                    companion::DecodeClockSampleValue(
+                        field.value, field.value_size, &parsed->clock) ==
+                        companion::ProtocolStatus::kOk;
                 clock_seen = true;
                 // An optional bad clock hint must not prevent ordinary sync.
-                if (!decision.has_clock && field.required) {
-                    decision.status = companion::kHelloAckStatusRejected;
-                    decision.error_reason = kEnrollmentErrorClockSample;
-                    return decision;
+                if (!parsed->has_clock && field.required) {
+                    decision->status = companion::kHelloAckStatusRejected;
+                    decision->error_reason = kEnrollmentErrorClockSample;
+                    return false;
                 }
             } else if (field.required) {
                 LogEnrollmentRejection("unknown_required_field", session_id);
-                decision.status = companion::kHelloAckStatusRejected;
-                decision.error_reason = kEnrollmentErrorUnknownRequiredField;
-                return decision;
+                decision->status = companion::kHelloAckStatusRejected;
+                decision->error_reason = kEnrollmentErrorUnknownRequiredField;
+                return false;
             }
         }
 
-        if (!has_cursors || (has_proof && has_identity)) {
-            decision.status = companion::kHelloAckStatusRejected;
-            decision.error_reason = !has_cursors ? kEnrollmentErrorSyncRequired : kEnrollmentErrorDuplicateField;
-            return decision;
+        if (!parsed->has_cursors || (parsed->has_proof && parsed->has_identity)) {
+            decision->status = companion::kHelloAckStatusRejected;
+            decision->error_reason = !parsed->has_cursors
+                ? kEnrollmentErrorSyncRequired
+                : kEnrollmentErrorDuplicateField;
+            return false;
         }
-        if (!has_proof && !has_identity) {
+        if (!parsed->has_proof && !parsed->has_identity) {
             NOTE4_LOGI(kTag, "hello_received", "session=%lu proof=absent",
                        static_cast<unsigned long>(session_id));
-            decision.status = companion::kHelloAckStatusRejected;
-            decision.error_reason = kEnrollmentErrorNoStoredIdentity;
-            return decision;
+            decision->status = companion::kHelloAckStatusRejected;
+            decision->error_reason = kEnrollmentErrorNoStoredIdentity;
+            return false;
+        }
+        return true;
+    }
+
+    void AuthorizeWithEnrollmentProof(uint32_t session_id,
+                                      const ParsedHelloFields& parsed,
+                                      HelloAckDecision* decision) {
+        if (stored_companion_id_valid &&
+            !ConstantTimeEqual(parsed.proof_companion_id.data(),
+                               stored_companion_id.data(),
+                               stored_companion_id.size())) {
+            decision->status = companion::kHelloAckStatusRejected;
+            decision->error_reason = kEnrollmentErrorIdentityMismatch;
+            return;
+        }
+        if (bootstrap == nullptr) {
+            LogEnrollmentRejection("missing_bootstrap", session_id);
+            peer_authorized.store(false, std::memory_order_release);
+            decision->status = companion::kHelloAckStatusRejected;
+            decision->error_reason = kEnrollmentErrorMissingBootstrap;
+            return;
         }
 
-        if (has_proof && stored_companion_id_valid && !ConstantTimeEqual(
-                proof_companion_id, stored_companion_id.data(), stored_companion_id.size())) {
-            decision.status = companion::kHelloAckStatusRejected;
-            decision.error_reason = kEnrollmentErrorIdentityMismatch;
-            return decision;
-        }
-        if (has_proof) {
-            if (bootstrap == nullptr) {
-                LogEnrollmentRejection("missing_bootstrap", session_id);
-                peer_authorized.store(false, std::memory_order_release);
-                decision.status = companion::kHelloAckStatusRejected;
-                decision.error_reason = kEnrollmentErrorMissingBootstrap;
-            } else {
-                companion::BootstrapStatus status =
-                    companion::BootstrapStatus::kInvalidState;
-                // Consume the single-use token only while the session is
-                // still current and transport-ready. Holding the link lock
-                // across validation closes the window between the session
-                // check and token consumption.
-                const bool session_current = ble.WithCurrentTransportSession(
-                    session_id, [&]() {
-                        status = bootstrap->ValidateAndPersistEnrollmentProof(
-                            session_id, proof_generation, proof_token,
-                            sizeof(proof_token), [&]() {
-                                return PersistCompanionIdentity(proof_companion_id, proof_generation);
-                            });
-                        if (status == companion::BootstrapStatus::kOk) SetSessionPeerAuthorized(session_id);
-                    });
-                if (!session_current) {
-                    LogEnrollmentRejection("session_changed", session_id);
-                    peer_authorized.store(false, std::memory_order_release);
-                    decision.status = companion::kHelloAckStatusRejected;
-                    decision.error_reason = kEnrollmentErrorSessionBindFailed;
-                } else if (status == companion::BootstrapStatus::kStoreError) {
-                    peer_authorized.store(false, std::memory_order_release);
-                    decision.status = companion::kHelloAckStatusRejected;
-                    decision.error_reason = kEnrollmentErrorStore;
-                } else if (status != companion::BootstrapStatus::kOk) {
-                    LogEnrollmentRejection("invalid_proof", session_id);
-                    peer_authorized.store(false, std::memory_order_release);
-                    decision.status = companion::kHelloAckStatusRejected;
-                    decision.error_reason = kEnrollmentErrorInvalidProof;
-                } else {
-                    NOTE4_LOGI(kTag, "companion_enrolled", "session=%lu generation=%lu",
-                               static_cast<unsigned long>(session_id),
-                               static_cast<unsigned long>(proof_generation));
-                }
+        companion::BootstrapStatus status =
+            companion::BootstrapStatus::kInvalidState;
+        // Consume the single-use token only while the session is still current
+        // and transport-ready, then release the BLE link lock before NVS flash
+        // I/O so GATT/GAP callbacks are never stalled by storage writes.
+        bool session_current = ble.WithCurrentTransportSession(
+            session_id, [&]() {
+                status = bootstrap->ValidateEnrollmentProof(
+                    session_id, parsed.proof_generation,
+                    parsed.proof_token.data(), parsed.proof_token.size());
+            });
+        if (session_current && status == companion::BootstrapStatus::kOk) {
+            if (!PersistCompanionIdentity(parsed.proof_companion_id.data(),
+                                          parsed.proof_generation)) {
+                status = companion::BootstrapStatus::kStoreError;
+            } else if (!ble.WithCurrentTransportSession(session_id, [&]() {
+                           SetSessionPeerAuthorized(session_id);
+                       })) {
+                session_current = false;
             }
         }
 
-        if (decision.status == companion::kHelloAckStatusOk && has_identity) {
-            if (!stored_companion_id_valid) {
-                LogEnrollmentRejection("no_stored_identity", session_id);
-                peer_authorized.store(false, std::memory_order_release);
-                decision.status = companion::kHelloAckStatusRejected;
-                decision.error_reason = kEnrollmentErrorNoStoredIdentity;
-            } else if (!ConstantTimeEqual(identity_companion_id,
-                                          stored_companion_id.data(),
-                                          stored_companion_id.size())) {
-                LogEnrollmentRejection("identity_mismatch", session_id);
-                peer_authorized.store(false, std::memory_order_release);
-                decision.status = companion::kHelloAckStatusRejected;
-                decision.error_reason = kEnrollmentErrorIdentityMismatch;
-            } else {
-                if (!ble.WithCurrentTransportSession(session_id, [&]() {
-                        SetSessionPeerAuthorized(session_id);
-                    })) {
-                    decision.status = companion::kHelloAckStatusRejected;
-                    decision.error_reason = kEnrollmentErrorSessionBindFailed;
-                }
-            }
+        if (!session_current) {
+            LogEnrollmentRejection("session_changed", session_id);
+            peer_authorized.store(false, std::memory_order_release);
+            decision->status = companion::kHelloAckStatusRejected;
+            decision->error_reason = kEnrollmentErrorSessionBindFailed;
+        } else if (status == companion::BootstrapStatus::kStoreError) {
+            peer_authorized.store(false, std::memory_order_release);
+            decision->status = companion::kHelloAckStatusRejected;
+            decision->error_reason = kEnrollmentErrorStore;
+        } else if (status != companion::BootstrapStatus::kOk) {
+            LogEnrollmentRejection("invalid_proof", session_id);
+            peer_authorized.store(false, std::memory_order_release);
+            decision->status = companion::kHelloAckStatusRejected;
+            decision->error_reason = kEnrollmentErrorInvalidProof;
+        } else {
+            NOTE4_LOGI(kTag, "companion_enrolled", "session=%lu generation=%lu",
+                       static_cast<unsigned long>(session_id),
+                       static_cast<unsigned long>(parsed.proof_generation));
+        }
+    }
+
+    void AuthorizeWithStoredIdentity(uint32_t session_id,
+                                     const ParsedHelloFields& parsed,
+                                     HelloAckDecision* decision) {
+        if (!stored_companion_id_valid) {
+            LogEnrollmentRejection("no_stored_identity", session_id);
+            peer_authorized.store(false, std::memory_order_release);
+            decision->status = companion::kHelloAckStatusRejected;
+            decision->error_reason = kEnrollmentErrorNoStoredIdentity;
+        } else if (!ConstantTimeEqual(parsed.identity_companion_id.data(),
+                                      stored_companion_id.data(),
+                                      stored_companion_id.size())) {
+            LogEnrollmentRejection("identity_mismatch", session_id);
+            peer_authorized.store(false, std::memory_order_release);
+            decision->status = companion::kHelloAckStatusRejected;
+            decision->error_reason = kEnrollmentErrorIdentityMismatch;
+        } else if (!ble.WithCurrentTransportSession(session_id, [&]() {
+                       SetSessionPeerAuthorized(session_id);
+                   })) {
+            decision->status = companion::kHelloAckStatusRejected;
+            decision->error_reason = kEnrollmentErrorSessionBindFailed;
+        }
+    }
+
+    void StartHelloSyncSession(const BleSnapshot& link,
+                               const companion::SyncCursors& peer_cursors,
+                               uint32_t sequence,
+                               HelloAckDecision* decision) {
+        decision->peer_authorized = IsSessionPeerAuthorized(link);
+        companion::SyncStatus status = companion::SyncStatus::kNotInitialized;
+        {
+            SemaphoreGuard guard(resource_mutex);
+            status = sync_session.Start(peer_cursors, MonotonicMilliseconds(),
+                                        sequence);
+        }
+        if (status != companion::SyncStatus::kOk) {
+            decision->status = companion::kHelloAckStatusRejected;
+            decision->peer_authorized = false;
+            decision->error_reason =
+                status == companion::SyncStatus::kStoreError ||
+                status == companion::SyncStatus::kNotInitialized
+                    ? kEnrollmentErrorStore
+                    : kEnrollmentErrorSyncCursors;
+            NOTE4_LOGW(kTag, "sync_reconcile_failed", "status=%u",
+                       static_cast<unsigned>(status));
+        }
+    }
+
+    HelloAckDecision ProcessHelloPayload(uint32_t session_id,
+                                         const BleSnapshot& link,
+                                         const companion::FrameView& frame) {
+        HelloAckDecision decision{};
+        ParsedHelloFields parsed{};
+        if (!ParseHelloFields(session_id, frame, &parsed, &decision)) {
+            return decision;
+        }
+        decision.has_clock = parsed.has_clock;
+        decision.clock = parsed.clock;
+
+        if (parsed.has_proof) {
+            AuthorizeWithEnrollmentProof(session_id, parsed, &decision);
+        } else if (parsed.has_identity) {
+            AuthorizeWithStoredIdentity(session_id, parsed, &decision);
         }
 
         if (decision.status == companion::kHelloAckStatusOk) {
-            decision.peer_authorized = IsSessionPeerAuthorized(link);
-            xSemaphoreTake(resource_mutex, portMAX_DELAY);
-            const auto status = sync_session.Start(peer_cursors, MonotonicMilliseconds(), frame.header.sequence);
-            xSemaphoreGive(resource_mutex);
-            if (status != companion::SyncStatus::kOk) {
-                decision.status = companion::kHelloAckStatusRejected;
-                decision.peer_authorized = false;
-                decision.error_reason = status == companion::SyncStatus::kStoreError ||
-                    status == companion::SyncStatus::kNotInitialized ? kEnrollmentErrorStore : kEnrollmentErrorSyncCursors;
-                NOTE4_LOGW(kTag, "sync_reconcile_failed", "status=%u",
-                           static_cast<unsigned>(status));
-            }
+            StartHelloSyncSession(link, parsed.peer_cursors,
+                                  frame.header.sequence, &decision);
         }
-        if (decision.status != companion::kHelloAckStatusOk) peer_authorized.store(false);
+        if (decision.status != companion::kHelloAckStatusOk) {
+            peer_authorized.store(false);
+        }
         return decision;
     }
 
@@ -612,7 +710,7 @@ struct ConnectivityService::Impl : PhoneResourceSender, companion::SyncStore,
 
     void ResourceSessionChanged() {
         if (resource_mutex == nullptr) return;
-        xSemaphoreTake(resource_mutex, portMAX_DELAY);
+        SemaphoreGuard guard(resource_mutex);
         clock_mailbox.Clear();
         next_outbound_sequence = 1;
         sync_session.Disconnect();
@@ -620,7 +718,6 @@ struct ConnectivityService::Impl : PhoneResourceSender, companion::SyncStore,
         if (resource_client != nullptr) {
             resource_client->PhoneDisconnected(MonotonicMilliseconds());
         }
-        xSemaphoreGive(resource_mutex);
     }
 
     // All callers hold resource_mutex, including foreground cancellation.
@@ -640,20 +737,19 @@ struct ConnectivityService::Impl : PhoneResourceSender, companion::SyncStore,
 
     uint32_t NextResourceWakeMs() {
         if (resource_mutex == nullptr) return UINT32_MAX;
-        xSemaphoreTake(resource_mutex, portMAX_DELAY);
+        SemaphoreGuard guard(resource_mutex);
         const uint32_t now_ms = MonotonicMilliseconds();
         const uint32_t resource_next = resource_client == nullptr ? UINT32_MAX
             : resource_client->NextWakeMs(now_ms);
         uint32_t next = std::min(resource_next, radio_arbiter.NextSyncWakeMs(sync_session, now_ms,
             resource_client != nullptr && resource_client->AwaitingPhone()));
         if (BookBusy()) next = std::min(next, uint32_t{100});
-        xSemaphoreGive(resource_mutex);
         return next;
     }
 
     void PollResource(const BleSnapshot& link) {
         if (resource_mutex == nullptr || resource_client == nullptr) return;
-        xSemaphoreTake(resource_mutex, portMAX_DELAY);
+        SemaphoreGuard guard(resource_mutex);
 #if CONFIG_NOTE4_ENABLE_BOOK_TRANSFER
         if (book_share && book_share->transfer.Busy()) {
             book_share->transfer.Poll(MonotonicMilliseconds(), BookPowerAllowed(resource_conditions), BookPolicyAllowed(resource_conditions));
@@ -681,7 +777,6 @@ struct ConnectivityService::Impl : PhoneResourceSender, companion::SyncStore,
                 : companion::PhoneAvailability::kUnavailable;
         resource_client->Poll(resource_conditions, MonotonicMilliseconds());
         UpdateRadio(MonotonicMilliseconds());
-        xSemaphoreGive(resource_mutex);
     }
 
     // Called by ResourceClient on the session owner while resource_mutex is
@@ -733,7 +828,7 @@ struct ConnectivityService::Impl : PhoneResourceSender, companion::SyncStore,
                 companion::ProtocolStatus::kOk) {
             decoded = {};
         }
-        xSemaphoreTake(resource_mutex, portMAX_DELAY);
+        SemaphoreGuard guard(resource_mutex);
         bool consumed = false;
         if (resource_sequence == frame.header.sequence &&
             resource_phone_session == session_id) {
@@ -747,19 +842,17 @@ struct ConnectivityService::Impl : PhoneResourceSender, companion::SyncStore,
                 }
             });
         }
-        xSemaphoreGive(resource_mutex);
         return consumed;
     }
 
     bool ProcessSyncFrame(uint32_t session_id, const companion::FrameView& frame) {
-        xSemaphoreTake(resource_mutex, portMAX_DELAY);
+        SemaphoreGuard guard(resource_mutex);
         bool consumed = false;
         ble.WithCurrentTransportSession(session_id, [&]() {
             if (peer_authorized.load() && peer_authorized_session_id.load() == session_id) {
                 consumed = sync_session.Receive(frame);
             }
         });
-        xSemaphoreGive(resource_mutex);
         return consumed;
     }
 
@@ -882,9 +975,10 @@ struct ConnectivityService::Impl : PhoneResourceSender, companion::SyncStore,
             if (decision.status == companion::kHelloAckStatusOk && decision.peer_authorized) {
                 std::array<uint8_t, companion::kSyncCursorValueSize> cursors{};
                 std::size_t cursor_size = 0;
-                xSemaphoreTake(self->resource_mutex, portMAX_DELAY);
-                companion::EncodeSyncCursors(self->sync_engine.Cursors(), cursors.data(), cursors.size(), &cursor_size);
-                xSemaphoreGive(self->resource_mutex);
+                {
+                    SemaphoreGuard guard(self->resource_mutex);
+                    companion::EncodeSyncCursors(self->sync_engine.Cursors(), cursors.data(), cursors.size(), &cursor_size);
+                }
                 writer.Add(companion::kRequiredFieldBit | companion::kHelloSyncCursorsType,
                            cursors.data(), cursor_size);
             }
@@ -907,12 +1001,11 @@ struct ConnectivityService::Impl : PhoneResourceSender, companion::SyncStore,
                     companion::LinkResult::kOk) {
                 self->protocol_negotiated_local.store(decision.status == companion::kHelloAckStatusOk);
                 if (decision.status == companion::kHelloAckStatusOk && decision.peer_authorized && decision.has_clock) {
-                    xSemaphoreTake(self->resource_mutex, portMAX_DELAY);
+                    SemaphoreGuard guard(self->resource_mutex);
                     self->ble.WithCurrentTransportSession(received_session_id, [&]() {
                         if (self->peer_authorized.load() && self->peer_authorized_session_id.load() == received_session_id)
                             self->clock_mailbox.Offer(decision.clock, received_session_id, received.received_at_ms);
                     });
-                    xSemaphoreGive(self->resource_mutex);
                 }
                 NOTE4_LOGI(
                     kTag, "protocol_negotiated_local", "session=%lu request=%lu authorized=%d",
@@ -924,16 +1017,19 @@ struct ConnectivityService::Impl : PhoneResourceSender, companion::SyncStore,
             }
         }
         if (self->resource_client != nullptr) {
-            xSemaphoreTake(self->resource_mutex, portMAX_DELAY);
-            self->resource_conditions.power_state = companion::ProductPowerState::kShutdown;
-            self->resource_client->Cancel(MonotonicMilliseconds());
-            xSemaphoreGive(self->resource_mutex);
+            {
+                SemaphoreGuard guard(self->resource_mutex);
+                self->resource_conditions.power_state = companion::ProductPowerState::kShutdown;
+                self->resource_client->Cancel(MonotonicMilliseconds());
+            }
             while (true) {
-                xSemaphoreTake(self->resource_mutex, portMAX_DELAY);
-                self->resource_client->Poll(self->resource_conditions, MonotonicMilliseconds());
-                self->UpdateRadio(MonotonicMilliseconds());
-                const bool busy = self->resource_client->WifiBusy();
-                xSemaphoreGive(self->resource_mutex);
+                bool busy = false;
+                {
+                    SemaphoreGuard guard(self->resource_mutex);
+                    self->resource_client->Poll(self->resource_conditions, MonotonicMilliseconds());
+                    self->UpdateRadio(MonotonicMilliseconds());
+                    busy = self->resource_client->WifiBusy();
+                }
                 if (!busy) break;
                 vTaskDelay(pdMS_TO_TICKS(20));
             }
@@ -942,11 +1038,13 @@ struct ConnectivityService::Impl : PhoneResourceSender, companion::SyncStore,
         if (self->book_share) {
             const auto started = MonotonicMilliseconds();
             do {
-                xSemaphoreTake(self->resource_mutex, portMAX_DELAY);
-                const bool stopped = self->book_share->transfer.Stop();
-                self->book_status = self->book_share->transfer.Snapshot();
-                self->UpdateRadio(MonotonicMilliseconds());
-                xSemaphoreGive(self->resource_mutex);
+                bool stopped = false;
+                {
+                    SemaphoreGuard guard(self->resource_mutex);
+                    stopped = self->book_share->transfer.Stop();
+                    self->book_status = self->book_share->transfer.Snapshot();
+                    self->UpdateRadio(MonotonicMilliseconds());
+                }
                 if (stopped) break;
                 vTaskDelay(pdMS_TO_TICKS(20));
             } while (MonotonicMilliseconds() - started < 2000);
