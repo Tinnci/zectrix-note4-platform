@@ -47,17 +47,8 @@ BleLink::BleLink() : impl_(new (std::nothrow) Impl()) {}
 
 BleLink::~BleLink() {
     Stop();
-    if (impl_ != nullptr && impl_->session_event != nullptr) {
-        vSemaphoreDelete(impl_->session_event);
-        impl_->session_event = nullptr;
-    }
-    if (impl_ != nullptr && impl_->lock != nullptr) {
-        vSemaphoreDelete(impl_->lock);
-        impl_->lock = nullptr;
-    }
-    if (impl_ != nullptr && impl_->advertise_mutex != nullptr) {
-        vSemaphoreDelete(impl_->advertise_mutex);
-        impl_->advertise_mutex = nullptr;
+    if (impl_ != nullptr) {
+        impl_->ReleasePrimitives();
     }
     delete impl_;
 }
@@ -67,29 +58,14 @@ companion::LinkResult BleLink::Initialize() {
     if (impl_->initialized) return companion::LinkResult::kOk;
     if (Impl::instance != nullptr) return companion::LinkResult::kBusy;
     impl_->lock = xSemaphoreCreateMutex();
-    if (impl_->lock == nullptr) return companion::LinkResult::kUnavailable;
     impl_->session_event = xSemaphoreCreateBinary();
-    if (impl_->session_event == nullptr) {
-        vSemaphoreDelete(impl_->lock);
-        impl_->lock = nullptr;
-        return companion::LinkResult::kUnavailable;
-    }
     impl_->advertise_mutex = xSemaphoreCreateMutex();
-    if (impl_->advertise_mutex == nullptr) {
-        vSemaphoreDelete(impl_->lock);
-        impl_->lock = nullptr;
-        vSemaphoreDelete(impl_->session_event);
-        impl_->session_event = nullptr;
+    if (impl_->lock == nullptr || impl_->session_event == nullptr ||
+        impl_->advertise_mutex == nullptr) {
+        impl_->ReleasePrimitives();
         return companion::LinkResult::kUnavailable;
     }
-    const auto release_primitives = [this]() {
-        vSemaphoreDelete(impl_->lock);
-        impl_->lock = nullptr;
-        vSemaphoreDelete(impl_->session_event);
-        impl_->session_event = nullptr;
-        vSemaphoreDelete(impl_->advertise_mutex);
-        impl_->advertise_mutex = nullptr;
-    };
+    const auto release_primitives = [this]() { impl_->ReleasePrimitives(); };
     Impl::instance = impl_;
     const esp_err_t result = nimble_port_init();
     if (result != ESP_OK) {
@@ -172,30 +148,29 @@ companion::LinkResult BleLink::Start(uint32_t pairing_window_ms) {
     if (pairing_window_ms == 0 || pairing_window_ms > 0x7fffffffU) {
         return companion::LinkResult::kInvalidArgument;
     }
-    xSemaphoreTake(impl_->lock, portMAX_DELAY);
-    if (impl_->connection_handle != kNoConnection ||
-        impl_->pairing_requested || impl_->state == BleState::kPairing) {
-        xSemaphoreGive(impl_->lock);
-        return companion::LinkResult::kBusy;
+    bool synchronized = false;
+    {
+        SemaphoreGuard guard(impl_->lock);
+        if (impl_->connection_handle != kNoConnection ||
+            impl_->pairing_requested || impl_->state == BleState::kPairing) {
+            return companion::LinkResult::kBusy;
+        }
+        impl_->pairing_requested = true;
+        synchronized = impl_->synchronized;
     }
-    impl_->pairing_requested = true;
-    const bool synchronized = impl_->synchronized;
-    xSemaphoreGive(impl_->lock);
     NOTE4_LOGI(kTag, "pairing_window_opened", "duration_ms=%lu",
                static_cast<unsigned long>(pairing_window_ms));
     if (!synchronized) return companion::LinkResult::kOk;
     if (ble_gap_adv_active()) {
         if (ble_gap_adv_stop() != 0) {
-            xSemaphoreTake(impl_->lock, portMAX_DELAY);
+            SemaphoreGuard guard(impl_->lock);
             impl_->pairing_requested = false;
-            xSemaphoreGive(impl_->lock);
             return companion::LinkResult::kTransportError;
         }
     }
     if (impl_->Advertise(true, static_cast<int32_t>(pairing_window_ms)) != 0) {
-        xSemaphoreTake(impl_->lock, portMAX_DELAY);
+        SemaphoreGuard guard(impl_->lock);
         impl_->pairing_requested = false;
-        xSemaphoreGive(impl_->lock);
         return companion::LinkResult::kTransportError;
     }
     return companion::LinkResult::kOk;
@@ -221,27 +196,25 @@ companion::LinkResult BleLink::SendForSession(uint32_t expected_session_id,
         companion::ProtocolStatus::kOk) {
         return companion::LinkResult::kInvalidArgument;
     }
-    xSemaphoreTake(impl_->lock, portMAX_DELAY);
-    if (expected_session_id != 0 &&
-        impl_->session_id != expected_session_id) {
-        xSemaphoreGive(impl_->lock);
-        return companion::LinkResult::kUnavailable;
+    {
+        SemaphoreGuard guard(impl_->lock);
+        if (expected_session_id != 0 &&
+            impl_->session_id != expected_session_id) {
+            return companion::LinkResult::kUnavailable;
+        }
+        if (impl_->state != BleState::kTransportReady || !impl_->subscribed) {
+            return companion::LinkResult::kUnavailable;
+        }
+        if (impl_->transmit_active) {
+            return companion::LinkResult::kBusy;
+        }
+        std::memcpy(impl_->transmit_frame.data(), frame, frame_size);
+        impl_->transmit_size = frame_size;
+        impl_->transmit_fragment = 0;
+        ++impl_->transmit_frame_id;
+        if (impl_->transmit_frame_id == 0) impl_->transmit_frame_id = 1;
+        impl_->transmit_active = true;
     }
-    if (impl_->state != BleState::kTransportReady || !impl_->subscribed) {
-        xSemaphoreGive(impl_->lock);
-        return companion::LinkResult::kUnavailable;
-    }
-    if (impl_->transmit_active) {
-        xSemaphoreGive(impl_->lock);
-        return companion::LinkResult::kBusy;
-    }
-    std::memcpy(impl_->transmit_frame.data(), frame, frame_size);
-    impl_->transmit_size = frame_size;
-    impl_->transmit_fragment = 0;
-    ++impl_->transmit_frame_id;
-    if (impl_->transmit_frame_id == 0) impl_->transmit_frame_id = 1;
-    impl_->transmit_active = true;
-    xSemaphoreGive(impl_->lock);
     return impl_->PumpTransmit() ? companion::LinkResult::kOk
                                  : companion::LinkResult::kTransportError;
 }
