@@ -1,4 +1,5 @@
 #include "note4_reader.h"
+#include "note4_font_pack.h"
 #include "note4_reader_bookmarks.h"
 #include "note4_reader_controller.h"
 #include "reader_internal.h"
@@ -481,9 +482,15 @@ void ControllerTests(const std::string& dir) {
     assert(reader.Handle(ok) == ReaderDecision::RenderQuality);
     assert(reader.scene() == ReaderScene::Options);
     assert(reader.Handle(ok) == ReaderDecision::RenderQuality);
-    assert(reader.engine().page().font == FontSize::Large);
+    assert(reader.engine().page().font == FontSize::Medium);
     assert(reader.engine().page().start == second);
     assert(bookmarks.Find("小说.txt", source.Size())->font == FontSize::Small);
+    reader.Presented(true);
+    assert(bookmarks.Find("小说.txt", source.Size())->font == FontSize::Medium);
+    // Cycle Medium -> Large -> Small cleanly.
+    assert(reader.Handle(ok) == ReaderDecision::RenderQuality);
+    assert(reader.Handle(ok) == ReaderDecision::RenderQuality);
+    assert(reader.engine().page().font == FontSize::Large);
     reader.Presented(true);
     assert(bookmarks.Find("小说.txt", source.Size())->font == FontSize::Large);
 
@@ -834,6 +841,169 @@ void CjkLayoutTests() {
         }
     }
 }
+
+std::vector<uint8_t> BuildSyntheticN4fp() {
+    auto push16 = [](std::vector<uint8_t>& out, uint16_t v) {
+        out.push_back(static_cast<uint8_t>(v & 0xFF));
+        out.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
+    };
+    auto push32 = [&](std::vector<uint8_t>& out, uint32_t v) {
+        push16(out, static_cast<uint16_t>(v & 0xFFFF));
+        push16(out, static_cast<uint16_t>((v >> 16) & 0xFFFF));
+    };
+    // Single 20px 2bpp Raw face with 2 glyphs: 'A' (0x41, advance 11) and '中' (0x4E2D, advance 20).
+    // 2 ranges: [0x41, 1, glyph 0], [0x4E2D, 1, glyph 1].
+    const uint32_t header_size = 32;
+    const uint32_t face_size = 40;
+    const uint32_t ranges_off = header_size + face_size;
+    const uint32_t metrics_off = ranges_off + 2 * 12;
+    const uint32_t bitmap_off = metrics_off + 2 * 12;
+
+    // Glyph 0 ('A'): 8x12 2bpp -> stride 2 bytes/row -> 24 bytes
+    std::vector<uint8_t> bmp0(24, 0xFF);
+    // Glyph 1 ('中'): 16x16 2bpp -> stride 4 bytes/row -> 64 bytes (mix of ink=3 and ink=1)
+    std::vector<uint8_t> bmp1(64, 0xD5);  // 0b11_01_01_01 per 4 pixels
+
+    const uint32_t bitmap_size = static_cast<uint32_t>(bmp0.size() + bmp1.size());
+    const uint32_t total_size = bitmap_off + bitmap_size;
+
+    std::vector<uint8_t> buf;
+    buf.reserve(total_size);
+    // Header (32 bytes)
+    buf.insert(buf.end(), {'N', '4', 'F', 'P'});
+    push16(buf, kFontPackVersion);
+    push16(buf, 0);
+    push32(buf, total_size);
+    push32(buf, 1);  // face_count
+    push32(buf, 0);  // crc32 (filled later or opened with verify_crc32=false)
+    buf.resize(header_size, 0);
+
+    // Face 0 (40 bytes): 20px 2bpp Raw
+    buf.push_back(20);  // pixel_size
+    buf.push_back(2);   // bpp
+    buf.push_back(0);   // Raw
+    buf.push_back(0);   // flags
+    buf.push_back(19);  // ascent
+    buf.push_back(5);   // descent
+    buf.push_back(24);  // line_height
+    buf.push_back(0);   // chunk_glyphs
+    push32(buf, 2);     // range_count
+    push32(buf, 2);     // glyph_count
+    push32(buf, ranges_off);
+    push32(buf, metrics_off);
+    push32(buf, bitmap_off);
+    push32(buf, bitmap_size);
+    push32(buf, 0);     // chunk_count
+    push32(buf, 0);     // reserved
+
+    // Ranges
+    push32(buf, 0x41); push32(buf, 1); push32(buf, 0);
+    push32(buf, 0x4E2D); push32(buf, 1); push32(buf, 1);
+
+    // Metrics (12 bytes each)
+    // Glyph 0 ('A')
+    push32(buf, 0); push16(buf, static_cast<uint16_t>(bmp0.size()));
+    buf.push_back(8); buf.push_back(12); buf.push_back(1); buf.push_back(4); buf.push_back(11); buf.push_back(0);
+    // Glyph 1 ('中')
+    push32(buf, static_cast<uint32_t>(bmp0.size())); push16(buf, static_cast<uint16_t>(bmp1.size()));
+    buf.push_back(16); buf.push_back(16); buf.push_back(2); buf.push_back(2); buf.push_back(20); buf.push_back(0);
+
+    // Bitmaps
+    buf.insert(buf.end(), bmp0.begin(), bmp0.end());
+    buf.insert(buf.end(), bmp1.begin(), bmp1.end());
+    assert(buf.size() == total_size);
+    return buf;
+}
+
+void MediumFontAndPackTests() {
+    assert(FontHeight(FontSize::Small) == 16 && FontLeading(FontSize::Small) == 4);
+    assert(FontHeight(FontSize::Medium) == 20 && FontLeading(FontSize::Medium) == 6);
+    assert(FontHeight(FontSize::Large) == 24 && FontLeading(FontSize::Large) == 8);
+    assert(static_cast<uint8_t>(FontSize::Small) == 0);
+    assert(static_cast<uint8_t>(FontSize::Large) == 1);
+    assert(static_cast<uint8_t>(FontSize::Medium) == 2);
+    assert(NextFontSize(FontSize::Small) == FontSize::Medium);
+    assert(NextFontSize(FontSize::Medium) == FontSize::Large);
+    assert(NextFontSize(FontSize::Large) == FontSize::Small);
+
+    // Bookmark wire backward compatibility: Small=0, Large=1, Medium=2, >=3 rejected.
+    Bookmark mark{};
+    std::strcpy(mark.book_id.data(), "compat.epub");
+    mark.source_bytes = 4096;
+    mark.position = {128, 1};
+    mark.progress_per_mille = 500;
+    for (auto font : {FontSize::Small, FontSize::Large, FontSize::Medium}) {
+        mark.font = font;
+        std::array<uint8_t, kBookmarkBytes> encoded{};
+        std::size_t size = 0;
+        assert(EncodeBookmark(mark, encoded.data(), encoded.size(), &size));
+        assert(encoded[1] == static_cast<uint8_t>(font));
+        Bookmark decoded{};
+        assert(DecodeBookmark(encoded.data(), size, &decoded));
+        assert(decoded == mark);
+    }
+    {
+        mark.font = FontSize::Medium;
+        std::array<uint8_t, kBookmarkBytes> encoded{};
+        std::size_t size = 0;
+        assert(EncodeBookmark(mark, encoded.data(), encoded.size(), &size));
+        encoded[1] = 3;  // invalid future enum value
+        Bookmark decoded{};
+        assert(!DecodeBookmark(encoded.data(), size, &decoded));
+    }
+
+    // Medium (20px, leading +6px -> 26px line pitch) pagination & CJK indent (40px).
+    std::string book;
+    for (int i = 0; i < 40; ++i) book += "中文排版测试第二行继续展示效果。";
+    Bytes source(book);
+    Engine engine;
+    assert(engine.Open(source, Format::Text) == Result::Ok);
+    assert(engine.Seek({}, FontSize::Small) == Result::Pending && Finish(engine) == Result::Ok);
+    const std::size_t small_count = engine.page().count;
+    assert(engine.SetFont(FontSize::Medium) == Result::Pending && Finish(engine) == Result::Ok);
+    const std::size_t medium_count = engine.page().count;
+    assert(engine.page().font == FontSize::Medium);
+    assert(engine.page().glyphs[0].x == 40);  // 2 * 20px CJK indent
+    int second_line_y = 0;
+    for (std::size_t i = 1; i < engine.page().count; ++i) {
+        if (engine.page().glyphs[i].y > 0) {
+            second_line_y = engine.page().glyphs[i].y;
+            break;
+        }
+    }
+    assert(second_line_y == 26);  // 20px + 6px leading
+    assert(engine.SetFont(FontSize::Large) == Result::Pending && Finish(engine) == Result::Ok);
+    const std::size_t large_count = engine.page().count;
+    assert(large_count < medium_count && medium_count < small_count);
+
+    // Optional .n4fp runtime font pack provider & LRU cache integration.
+    assert(ActiveFontPack() == nullptr && ActiveFontCache() == nullptr);
+    const int unifont_a_20 = GlyphWidth('A', FontSize::Medium);
+    assert(unifont_a_20 == 10);
+
+    const auto raw_pack = BuildSyntheticN4fp();
+    FontPack pack;
+    assert(pack.Open(raw_pack.data(), raw_pack.size(), false));
+    GlyphLruCache cache(32 * 1024);
+    assert(cache.valid());
+
+    SetFontPack(&pack, &cache);
+    assert(ActiveFontPack() == &pack && ActiveFontCache() == &cache);
+    assert(GlyphWidth('A', FontSize::Medium) == 11);      // native .n4fp advance
+    assert(GlyphWidth(0x4E2D, FontSize::Medium) == 20);   // native .n4fp advance
+    assert(GlyphWidth('B', FontSize::Medium) == 10);      // fallback to Unifont
+
+    const auto face20 = pack.FindFace(20, 2);
+    assert(face20.valid());
+    const auto* g1 = cache.Get(face20, 0x4E2D);
+    assert(g1 != nullptr && g1->bpp == 2 && g1->width == 16 && g1->height == 16);
+    const auto* g2 = cache.Get(face20, 0x4E2D);
+    assert(g2 == g1 && cache.stats().hits == 1 && cache.stats().misses == 1);
+
+    SetFontPack(nullptr);
+    assert(ActiveFontPack() == nullptr && ActiveFontCache() == nullptr);
+    assert(GlyphWidth('A', FontSize::Medium) == unifont_a_20);
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -843,6 +1013,7 @@ int main(int argc, char** argv) {
     RichPaginationTests(dir);
     TextTests();
     CjkLayoutTests();
+    MediumFontAndPackTests();
     const auto text = EpubTest(dir + "/stored.epub");
     assert(text == EpubTest(dir + "/deflated.epub"));
     assert(text == EpubTest(dir + "/descriptor.epub"));

@@ -792,20 +792,42 @@ esp_err_t UiEngine::ShowImage4Bpp(const uint8_t* pixels, size_t size) {
     return RefreshFull();
 }
 
-void UiEngine::OverlayGrayStatus() {
-    for (int y = 0; y < kStatusHeight; ++y) {
-        for (int x = 0; x < 400; x += 2) {
-            const uint8_t bits = canvas_.data()[y * Canvas::kStride + x / 8];
-            gray_frame_[y * 200 + x / 2] =
-                ((bits & (0x80 >> (x & 7))) ? 0xf0 : 0) |
-                ((bits & (0x80 >> ((x + 1) & 7))) ? 0x0f : 0);
+void UiEngine::ComposeViewportsForGray() {
+    viewports_.Invalidate(kStatusViewPort);
+    viewports_.Invalidate(kContentViewPort, true);
+    viewports_.Compose(canvas_);
+}
+
+void UiEngine::OverlayGrayCanvasRect(note4::display::Rect region) {
+    if (!gray_frame_ || canvas_.portrait()) return;
+    const int x0 = std::clamp(region.x, 0, Canvas::kWidth);
+    const int y0 = std::clamp(region.y, 0, Canvas::kHeight);
+    const int x1 = std::clamp(region.x + std::max(0, region.width), x0, Canvas::kWidth);
+    const int y1 = std::clamp(region.y + std::max(0, region.height), y0, Canvas::kHeight);
+    for (int y = y0; y < y1; ++y) {
+        const uint8_t* src_row = canvas_.data() + static_cast<size_t>(y) * Canvas::kStride;
+        uint8_t* dst_row = gray_frame_.get() + static_cast<size_t>(y) * (Canvas::kWidth / 2);
+        for (int x = x0; x < x1; ++x) {
+            const bool white = (src_row[x >> 3] & (0x80u >> (x & 7))) != 0;
+            const uint8_t nibble = white ? 0x0fu : 0x00u;
+            uint8_t& dst = dst_row[x >> 1];
+            if ((x & 1) == 0) {
+                dst = static_cast<uint8_t>((dst & 0x0fu) | (nibble << 4));
+            } else {
+                dst = static_cast<uint8_t>((dst & 0xf0u) | nibble);
+            }
         }
     }
+}
+
+void UiEngine::OverlayGrayStatus() {
+    OverlayGrayCanvasRect({0, 0, Canvas::kWidth, kStatusHeight});
 }
 
 esp_err_t UiEngine::ClearDisplay() {
     if (display_ == nullptr) return ESP_ERR_INVALID_STATE;
     gray_frame_.reset();
+    gray2_frame_.reset();
     UseCanvasMode(false);
     canvas_.ResetClip();
     canvas_.Clear();

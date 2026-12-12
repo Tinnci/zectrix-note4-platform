@@ -16,7 +16,7 @@ for profile in full chinese-only english-only; do
     sources=()
     if [ "$profile" = full ]; then
         reader=1
-        sources+=("$reader_dir/note4_reader_font.cc" "$work_dir/font.o")
+        sources+=("$reader_dir/note4_reader_font.cc" "$reader_dir/note4_font_pack.cc" "$work_dir/font.o")
     elif [ "$profile" = english-only ]; then
         chinese=0
     fi

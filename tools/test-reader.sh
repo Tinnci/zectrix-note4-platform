@@ -20,6 +20,7 @@ common=(
     -I"$root_dir/components/note4_storage/include"
     "$reader_dir/note4_reader.cc" "$reader_dir/note4_reader_zip.cc"
     "$reader_dir/note4_reader_text.cc" "$reader_dir/note4_reader_font.cc"
+    "$reader_dir/note4_font_pack.cc"
     "$reader_dir/note4_reader_bookmarks.cc"
     "$reader_dir/note4_reader_platform.cc"
     "$root_dir/components/note4_app/note4_scene_manager.cc"

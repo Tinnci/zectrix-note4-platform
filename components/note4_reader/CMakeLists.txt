@@ -6,6 +6,7 @@ endif()
 idf_component_register(
     SRCS "note4_reader.cc" "note4_reader_zip.cc" "note4_reader_text.cc"
          "note4_reader_font.cc" "note4_reader_font_data.S"
+         "note4_font_pack.cc"
          "note4_reader_bookmarks.cc" "note4_reader_platform.cc"
          "third_party/miniz/miniz_tinfl.c"
     INCLUDE_DIRS "include"
