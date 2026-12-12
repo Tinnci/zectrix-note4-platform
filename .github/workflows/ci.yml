@@ -26,8 +26,55 @@ defaults:
     shell: bash
 
 jobs:
+  changes:
+    name: Detect changed paths
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      host: ${{ steps.filter.outputs.host }}
+      android: ${{ steps.filter.outputs.android }}
+      runtime: ${{ steps.filter.outputs.runtime }}
+      firmware: ${{ steps.filter.outputs.firmware }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Classify changed files
+        id: filter
+        run: |
+          set -euo pipefail
+          base=""
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            base="${{ github.event.pull_request.base.sha }}"
+          elif [ "${{ github.event_name }}" = "push" ]; then
+            base="${{ github.event.before }}"
+          fi
+
+          if [ -z "$base" ] || [ "$base" = "0000000000000000000000000000000000000000" ] ||
+              ! git cat-file -e "$base^{commit}" 2>/dev/null; then
+            printf 'host=true\nandroid=true\nruntime=true\nfirmware=true\n' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          changed="$(git diff --name-only "$base" "${{ github.sha }}")"
+          has_match() {
+            printf '%s\n' "$changed" | grep -Eq "$1" && echo true || echo false
+          }
+
+          {
+            echo "host=$(has_match '^(main/|components/|tools/|apps/|examples/|protocol/|CMakeLists\.txt|\.github/workflows/ci\.yml)')"
+            echo "android=$(has_match '^(android-companion/|tools/test-android-companion\.sh|\.github/workflows/ci\.yml)')"
+            echo "runtime=$(has_match '^(tools/runtime-qualification/|components/|main/|\.github/workflows/ci\.yml)')"
+            echo "firmware=$(has_match '^(main/|components/|cmake/|CMakeLists\.txt|dependencies\.lock|partitions\.csv|sdkconfig\.defaults|version\.txt|tools/(build-firmware\.sh|capture-build-provenance\.sh|profiles/)|\.github/workflows/ci\.yml)')"
+          } >> "$GITHUB_OUTPUT"
+
   host-tests:
     name: Host tests and static checks
+    needs: changes
+    if: ${{ needs.changes.outputs.host == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -75,6 +122,8 @@ jobs:
 
   android:
     name: Android companion
+    needs: changes
+    if: ${{ needs.changes.outputs.android == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -122,6 +171,8 @@ jobs:
 
   runtime-qualification:
     name: Bounded runtime qualification
+    needs: changes
+    if: ${{ needs.changes.outputs.runtime == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -149,7 +200,8 @@ jobs:
 
   firmware:
     name: ESP32-S3 firmware
-    if: ${{ !inputs.skip_firmware }}
+    needs: changes
+    if: ${{ needs.changes.outputs.firmware == 'true' && !inputs.skip_firmware }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
