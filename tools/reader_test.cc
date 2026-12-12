@@ -683,6 +683,157 @@ void ContinueReadingTests(const std::string& dir) {
         assert(pending_store.local == persisted);
     }
 }
+void CjkLayoutTests() {
+    auto line_glyphs = [](const Page& page, uint16_t row_y) {
+        std::vector<Glyph> result;
+        for (std::size_t i = 0; i < page.count; ++i)
+            if (page.glyphs[i].y == row_y) result.push_back(page.glyphs[i]);
+        return result;
+    };
+
+    // 1. Smart paragraph indentation: pure English has 0 indent; Chinese with leading U+3000
+    // strips duplicate fullwidth spaces and keeps a single 2-em indent (32px at Small, 48px at Large).
+    {
+        std::string text = "Pure English paragraph without CJK characters.\n"
+                           "\xe3\x80\x80\xe3\x80\x80中文段落测试。\n"
+                           "Note4 是一款墨水屏阅读器。\n";
+        Bytes source(text);
+        Engine engine;
+        assert(engine.Open(source, Format::Text) == Result::Ok);
+        assert(engine.Seek({}, FontSize::Small) == Result::Pending && Finish(engine) == Result::Ok);
+        const auto& page = engine.page();
+        const auto rendered = Text(page);
+        assert(rendered.find(U'\u3000') == std::u32string::npos);
+        const auto row0 = line_glyphs(page, 0);
+        const auto row1 = line_glyphs(page, 20);
+        const auto row2 = line_glyphs(page, 40);
+        assert(!row0.empty() && row0[0].codepoint == 'P' && row0[0].x == 0);
+        assert(!row1.empty() && row1[0].codepoint == U'中' && row1[0].x == 32);
+        assert(!row2.empty() && row2[0].codepoint == 'N' && row2[0].x == 32);
+
+        // Resuming directly at '中' after U+3000 still recovers 2-em indent.
+        const auto anchor = static_cast<uint32_t>(text.find("中文"));
+        assert(engine.Seek({anchor, 0}, FontSize::Small) == Result::Pending && Finish(engine) == Result::Ok);
+        assert(engine.page().glyphs[0].codepoint == U'中' && engine.page().glyphs[0].x == 32);
+        assert(engine.Seek({anchor, 0}, FontSize::Large) == Result::Pending && Finish(engine) == Result::Ok);
+        assert(engine.page().glyphs[0].codepoint == U'中' && engine.page().glyphs[0].x == 48);
+    }
+
+    // 2. Expanded kinsoku: U+2014 (em-dash), U+00B7 (middle dot), U+2026 (ellipsis),
+    // and Japanese small kana (っ, ー) must not start a wrapped line.
+    {
+        // 22 fullwidth chars + 2em indent = 24 * 16 = 384px on line 1.
+        // Putting 22 ideographs before each prohibited char forces a wrap right before it.
+        const std::string prefix = "一二三四五六七八九十一二三四五六七八九十一二";
+        const std::pair<const char*, uint32_t> cases[] = {
+            {"——破折号测试", 0x2014},
+            {"·中点测试", 0x00b7},
+            {"……省略号测试", 0x2026},
+            {"っ小假名测试", 0x3063},
+            {"ー长音测试", 0x30fc},
+        };
+        for (const auto& [suffix, forbidden] : cases) {
+            Bytes source(prefix + suffix);
+            Engine engine;
+            assert(engine.Open(source, Format::Text) == Result::Ok);
+            assert(engine.Seek({}, FontSize::Small) == Result::Pending && Finish(engine) == Result::Ok);
+            const auto& page = engine.page();
+            Text(page);
+            const auto row1 = line_glyphs(page, 20);
+            assert(!row1.empty());
+            assert(row1[0].codepoint != forbidden);
+            // Paired em-dash must stay together on the same line.
+            if (forbidden == 0x2014) {
+                int dash_y = -1;
+                int dashes = 0;
+                for (std::size_t i = 0; i < page.count; ++i) {
+                    if (page.glyphs[i].codepoint == 0x2014) {
+                        if (dash_y < 0) dash_y = page.glyphs[i].y;
+                        assert(page.glyphs[i].y == dash_y);
+                        ++dashes;
+                    }
+                }
+                assert(dashes == 2);
+            }
+        }
+    }
+
+    // 3. Consecutive fullwidth punctuation compression (moji-tsume) and CJK-Latin optical spacing.
+    {
+        Bytes source("《书名》，「引文」。\n使用Note4阅读。\n你好，Note4。\n");
+        Engine engine;
+        assert(engine.Open(source, Format::Text) == Result::Ok);
+        for (auto font : {FontSize::Small, FontSize::Large}) {
+            assert(engine.Seek({}, font) == Result::Pending && Finish(engine) == Result::Ok);
+            const auto& page = engine.page();
+            Text(page);
+            const int em = FontHeight(font);
+            const int opt = em / 5;
+            bool checked_close_close = false, checked_close_open = false;
+            bool checked_cjk_latin = false, checked_latin_cjk = false, checked_punct_latin = false;
+            for (std::size_t i = 1; i < page.count; ++i) {
+                if (page.glyphs[i].y != page.glyphs[i - 1].y) continue;
+                const uint32_t left = page.glyphs[i - 1].codepoint;
+                const uint32_t right = page.glyphs[i].codepoint;
+                const int dx = page.glyphs[i].x - page.glyphs[i - 1].x;
+                if (left == U'》' && right == U'，') {
+                    assert(dx == em - em / 2);
+                    checked_close_close = true;
+                } else if (left == U'，' && right == U'「') {
+                    assert(dx == em - em / 2);
+                    checked_close_open = true;
+                } else if (left == U'用' && right == 'N') {
+                    assert(dx == GlyphWidth(left, font) + opt);
+                    checked_cjk_latin = true;
+                } else if (left == '4' && right == U'阅') {
+                    assert(dx == GlyphWidth(left, font) + opt);
+                    checked_latin_cjk = true;
+                } else if (left == U'，' && right == 'N') {
+                    assert(dx == GlyphWidth(left, font));
+                    checked_punct_latin = true;
+                }
+            }
+            assert(checked_close_close && checked_close_open &&
+                   checked_cjk_latin && checked_latin_cjk && checked_punct_latin);
+        }
+    }
+
+    // 4. Full-line justification on wrapped lines (both CJK and English), ragged-right on final line.
+    {
+        // CJK paragraph whose first line wraps early due to kinsoku, leaving slack to justify.
+        Bytes cjk("一二三四五六七八九十一二三四五六七八九十一，二三四五。\n");
+        Engine engine;
+        assert(engine.Open(cjk, Format::Text) == Result::Ok);
+        assert(engine.Seek({}, FontSize::Small) == Result::Pending && Finish(engine) == Result::Ok);
+        const auto& page = engine.page();
+        Text(page);
+        const auto row0 = line_glyphs(page, 0);
+        const auto row1 = line_glyphs(page, 20);
+        assert(!row0.empty() && !row1.empty());
+        const auto& last0 = row0.back();
+        const auto& last1 = row1.back();
+        assert(last0.x + GlyphWidth(last0.codepoint, page.font, last0.style) == Page::kWidth);
+        assert(last1.x + GlyphWidth(last1.codepoint, page.font, last1.style) < Page::kWidth);
+
+        // English paragraph: wrapped line justifies across spaces without splitting words.
+        Bytes eng("The quick brown fox jumps over the lazy dog and keeps running down the road.\n");
+        assert(engine.Open(eng, Format::Text) == Result::Ok);
+        assert(engine.Seek({}, FontSize::Small) == Result::Pending && Finish(engine) == Result::Ok);
+        const auto& epage = engine.page();
+        Text(epage);
+        const auto erow0 = line_glyphs(epage, 0);
+        const auto erow1 = line_glyphs(epage, 20);
+        assert(!erow0.empty() && !erow1.empty());
+        assert(erow0[0].x == 0);
+        assert(erow0.back().x + GlyphWidth(erow0.back().codepoint, epage.font) == Page::kWidth);
+        assert(erow1.back().x + GlyphWidth(erow1.back().codepoint, epage.font) < Page::kWidth);
+        // Letters inside words remain tightly adjacent.
+        for (std::size_t i = 1; i < erow0.size(); ++i) {
+            if (erow0[i - 1].codepoint != ' ' && erow0[i].codepoint != ' ')
+                assert(erow0[i].x - erow0[i - 1].x == GlyphWidth(erow0[i - 1].codepoint, epage.font));
+        }
+    }
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -691,6 +842,7 @@ int main(int argc, char** argv) {
     RichDecoderTests();
     RichPaginationTests(dir);
     TextTests();
+    CjkLayoutTests();
     const auto text = EpubTest(dir + "/stored.epub");
     assert(text == EpubTest(dir + "/deflated.epub"));
     assert(text == EpubTest(dir + "/descriptor.epub"));

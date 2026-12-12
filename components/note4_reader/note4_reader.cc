@@ -7,23 +7,78 @@
 namespace note4::reader {
 namespace {
 using detail::Token;
+bool SmallKana(uint32_t cp) {
+    constexpr uint32_t chars[] = {
+        0x3005, 0x3041, 0x3043, 0x3045, 0x3047, 0x3049, 0x3063, 0x3083, 0x3085, 0x3087,
+        0x308e, 0x3095, 0x3096, 0x309d, 0x309e, 0x30a1, 0x30a3, 0x30a5, 0x30a7, 0x30a9,
+        0x30c3, 0x30e3, 0x30e5, 0x30e7, 0x30ee, 0x30f5, 0x30f6, 0x30fc, 0x30fd, 0x30fe,
+    };
+    for (auto c : chars) if (c == cp) return true;
+    return false;
+}
 bool Opening(uint32_t cp) {
     constexpr uint32_t chars[] = {'(', '[', '{', 0x2018, 0x201c, 0x3008, 0x300a,
-        0x300c, 0x300e, 0x3010, 0x3014, 0xff08, 0xff3b, 0xff5b};
+        0x300c, 0x300e, 0x3010, 0x3014, 0x3016, 0x3018, 0x301d, 0xff08, 0xff3b, 0xff5b};
     for (auto c : chars) if (c == cp) return true;
     return false;
 }
 bool Closing(uint32_t cp) {
+    if (SmallKana(cp)) return true;
     constexpr uint32_t chars[] = {')', ']', '}', ',', '.', ':', ';', '!', '?',
-        0x2019, 0x201d, 0x2026, 0x3001, 0x3002, 0x3009, 0x300b, 0x300d,
-        0x300f, 0x3011, 0x3015, 0xff01, 0xff09, 0xff0c, 0xff0e, 0xff1a,
-        0xff1b, 0xff1f, 0xff3d, 0xff5d};
+        0x00b7, 0x2014, 0x2019, 0x201d, 0x2026, 0x3001, 0x3002, 0x3009, 0x300b, 0x300d,
+        0x300f, 0x3011, 0x3015, 0x3017, 0x3019, 0x301e, 0x301f, 0x30fb, 0xff01, 0xff09,
+        0xff0c, 0xff0e, 0xff1a, 0xff1b, 0xff1f, 0xff3d, 0xff5d};
     for (auto c : chars) if (c == cp) return true;
     return false;
 }
+bool FullwidthOpening(uint32_t cp) {
+    constexpr uint32_t chars[] = {0x2018, 0x201c, 0x3008, 0x300a, 0x300c, 0x300e,
+        0x3010, 0x3014, 0x3016, 0x3018, 0x301d, 0xff08, 0xff3b, 0xff5b};
+    for (auto c : chars) if (c == cp) return true;
+    return false;
+}
+bool FullwidthClosing(uint32_t cp) {
+    constexpr uint32_t chars[] = {0x2019, 0x201d, 0x3001, 0x3002, 0x3009, 0x300b,
+        0x300d, 0x300f, 0x3011, 0x3015, 0x3017, 0x3019, 0x301e, 0x301f, 0xff01, 0xff09,
+        0xff0c, 0xff0e, 0xff1a, 0xff1b, 0xff1f, 0xff3d, 0xff5d};
+    for (auto c : chars) if (c == cp) return true;
+    return false;
+}
+bool IsAsciiAlnum(uint32_t cp) {
+    return (cp >= '0' && cp <= '9') || (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z');
+}
+bool IsCjkBody(uint32_t cp) {
+    return IsCjk(cp) && !FullwidthOpening(cp) && !FullwidthClosing(cp) &&
+        cp != 0x3000 && cp != 0x30fb;
+}
 bool BreakBetween(uint32_t left, uint32_t right) {
     if (Opening(left) || Closing(right) || left == 0xa0 || right == 0xa0) return false;
-    return left == ' ' || right == ' ' || left == '-' || IsCjk(left) || IsCjk(right);
+    return left == ' ' || right == ' ' || left == '-' || left == 0x2014 ||
+        IsCjk(left) || IsCjk(right);
+}
+int PairSpacing(const Token& left, const Token& right, FontSize font) {
+    const int em = FontHeight(font);
+    const int left_w = GlyphWidth(left.codepoint, font, left.style);
+    const int right_w = GlyphWidth(right.codepoint, font, right.style);
+    if (left_w >= em && right_w >= em) {
+        const bool left_close = FullwidthClosing(left.codepoint);
+        const bool left_open = FullwidthOpening(left.codepoint);
+        const bool right_close = FullwidthClosing(right.codepoint);
+        const bool right_open = FullwidthOpening(right.codepoint);
+        if ((left_close && (right_close || right_open)) || (left_open && right_open))
+            return -(em / 2);
+    }
+    if ((IsCjkBody(left.codepoint) && IsAsciiAlnum(right.codepoint)) ||
+        (IsAsciiAlnum(left.codepoint) && IsCjkBody(right.codepoint)))
+        return em / 5;
+    return 0;
+}
+bool IsJustifyGap(const Token& left, const Token& right, int pair) {
+    if (pair < 0) return false;
+    if (left.codepoint == ' ') return true;
+    if (right.codepoint == ' ') return false;
+    return BreakBetween(left.codepoint, right.codepoint) &&
+        (IsCjk(left.codepoint) || IsCjk(right.codepoint));
 }
 
 std::size_t PreviousScalar(const uint8_t* bytes, std::size_t size, uint32_t* cp) {
@@ -93,6 +148,8 @@ struct Engine::Impl {
     bool chapter_end = false;
     bool seeking = false;
     bool text_context_pending = false;
+    bool paragraph_start_pending = false;
+    bool paragraph_cjk_indent = false;
     uint32_t text_cursor = 0;
 
     Result TextContext() {
@@ -102,7 +159,7 @@ struct Engine::Impl {
             if (!book.source->Read(text_cursor - size, bytes.data(), size)) return Result::IoError;
             uint32_t cp = 0;
             text_cursor = text_cursor - size + PreviousScalar(bytes.data(), size, &cp);
-            const bool ignored = cp == ' ' || (cp < 0x20 && cp != '\r' && cp != '\n') ||
+            const bool ignored = cp == ' ' || cp == 0x3000 || (cp < 0x20 && cp != '\r' && cp != '\n') ||
                 cp == 0x7f || cp == 0xfeff || cp == 0xad || cp == 0x200b;
             if (ignored && text_cursor) return Result::Pending;
         }
@@ -119,8 +176,14 @@ struct Engine::Impl {
         work.end = false;
         work.progress_per_mille = 0;
         y = 0;
-        if (!keep_line) { line_size = 0; line_width = line_height = indent = 0; }
-        else LayoutLine();
+        if (!keep_line) {
+            line_size = 0;
+            line_width = line_height = indent = 0;
+            paragraph_start_pending = false;
+            paragraph_cjk_indent = false;
+        } else {
+            LayoutLine();
+        }
     }
 
     Result Start(Position position, FontSize font, Job kind, bool forward = false) {
@@ -160,25 +223,63 @@ struct Engine::Impl {
 
     bool PageFull() const { return y + FontHeight(work.font) > page_height; }
 
+    bool LineHasCjk() const {
+        for (std::size_t i = 0; i < line_size; ++i)
+            if (IsCjk(line[i].codepoint)) return true;
+        return false;
+    }
+
     void MeasureLine() {
         while (line_size && line[0].codepoint == ' ') {
             std::move(line.begin() + 1, line.begin() + line_size, line.begin());
             --line_size;
         }
-        indent = line_size && line[0].paragraph ? 2 * FontHeight(work.font) : 0;
+        const bool should_indent = line_size && line[0].paragraph &&
+            (paragraph_cjk_indent || LineHasCjk());
+        indent = should_indent ? 2 * FontHeight(work.font) : 0;
         line_width = indent;
         line_height = 0;
         for (std::size_t i = 0; i < line_size; ++i) {
+            if (i > 0) line_width += PairSpacing(line[i - 1], line[i], work.font);
             line_width += GlyphWidth(line[i].codepoint, work.font, line[i].style);
             line_height = std::max(line_height, GlyphHeight(line[i].codepoint, work.font, line[i].style));
         }
     }
 
-    void Flush(std::size_t count) {
+    void Flush(std::size_t count, bool justify = false) {
         std::size_t printed = count;
         while (printed && line[printed - 1].codepoint == ' ') --printed;
+        int extra_base = 0;
+        int extra_rem = 0;
+        if (justify && printed > 1) {
+            int natural = indent;
+            int gaps = 0;
+            for (std::size_t i = 0; i < printed; ++i) {
+                if (i > 0) {
+                    const int pair = PairSpacing(line[i - 1], line[i], work.font);
+                    natural += pair;
+                    if (IsJustifyGap(line[i - 1], line[i], pair)) ++gaps;
+                }
+                natural += GlyphWidth(line[i].codepoint, work.font, line[i].style);
+            }
+            const int slack = page_width - natural;
+            const int max_extra = FontHeight(work.font) / 2;
+            if (slack > 0 && gaps > 0 && slack <= gaps * max_extra) {
+                extra_base = slack / gaps;
+                extra_rem = slack % gaps;
+            }
+        }
         int x = indent;
+        int gap_index = 0;
         for (std::size_t i = 0; i < printed; ++i) {
+            if (i > 0) {
+                const int pair = PairSpacing(line[i - 1], line[i], work.font);
+                x += pair;
+                if ((extra_base || extra_rem) && IsJustifyGap(line[i - 1], line[i], pair)) {
+                    x += extra_base + (gap_index < extra_rem ? 1 : 0);
+                    ++gap_index;
+                }
+            }
             const auto cp = line[i].codepoint;
             if (work.count < work.glyphs.size())
                 work.glyphs[work.count++] = {cp, static_cast<uint16_t>(x), static_cast<uint16_t>(y), line[i].style};
@@ -188,20 +289,48 @@ struct Engine::Impl {
         if (printed) y += FontHeight(work.font) + (work.font == FontSize::Large ? 8 : 4);
         std::move(line.begin() + count, line.begin() + line_size, line.begin());
         line_size -= count;
+        paragraph_cjk_indent = false;
         MeasureLine();
     }
 
     bool Add(const Token& token) {
         work.next = token.after;
         if (token.codepoint == '\n') {
-            if (line_size) Flush(line_size);
+            paragraph_start_pending = false;
+            if (line_size) Flush(line_size, false);
+            else paragraph_cjk_indent = false;
             return PageFull();
         }
-        if (!line_size && token.codepoint == ' ') return false;
-        if (!line_size) indent = line_width = token.paragraph ? 2 * FontHeight(work.font) : 0;
-        line[line_size++] = token;
-        line_width += GlyphWidth(token.codepoint, work.font, token.style);
-        line_height = std::max(line_height, GlyphHeight(token.codepoint, work.font, token.style));
+        if (!line_size) {
+            if (token.codepoint == 0x3000 && (token.paragraph || paragraph_start_pending)) {
+                paragraph_start_pending = true;
+                paragraph_cjk_indent = true;
+                return false;
+            }
+            if (token.codepoint == ' ') {
+                if (token.paragraph) paragraph_start_pending = true;
+                return false;
+            }
+        }
+        Token item = token;
+        if (!line_size && paragraph_start_pending) {
+            item.paragraph = true;
+            paragraph_start_pending = false;
+        }
+        if (line_size == line.size()) Flush(line_size - 1, true);
+        if (!line_size) {
+            indent = (item.paragraph && (paragraph_cjk_indent || IsCjk(item.codepoint)))
+                ? 2 * FontHeight(work.font) : 0;
+            line_width = indent;
+            line_height = 0;
+        } else if (line[0].paragraph && !indent && IsCjk(item.codepoint)) {
+            indent = 2 * FontHeight(work.font);
+            line_width += indent;
+        }
+        if (line_size > 0) line_width += PairSpacing(line[line_size - 1], item, work.font);
+        line[line_size++] = item;
+        line_width += GlyphWidth(item.codepoint, work.font, item.style);
+        line_height = std::max(line_height, GlyphHeight(item.codepoint, work.font, item.style));
         return LayoutLine();
     }
 
@@ -214,11 +343,21 @@ struct Engine::Impl {
         }
         if (line_width <= page_width) return false;
         std::size_t split = 0;
-        for (std::size_t i = 1; i < line_size; ++i)
+        std::size_t fit_end = 1;
+        int prefix_width = indent;
+        int trimmed_width = indent;
+        for (std::size_t i = 1; i < line_size; ++i) {
+            const int prev_w = GlyphWidth(line[i - 1].codepoint, work.font, line[i - 1].style);
+            const int pair = i > 1 ? PairSpacing(line[i - 2], line[i - 1], work.font) : 0;
+            prefix_width += pair + prev_w;
+            if (line[i - 1].codepoint != ' ') trimmed_width = prefix_width;
+            if (trimmed_width > page_width) break;
+            fit_end = i;
             if (BreakBetween(line[i - 1].codepoint, line[i].codepoint)) split = i;
+        }
         // An overlong Latin word must still advance by complete Unicode scalars.
-        if (!split) split = line_size - 1;
-        Flush(split);
+        if (!split) split = fit_end;
+        Flush(split, true);
         if (PageFull() || y + line_height > page_height) {
             if (line_size) work.next = line[0].start;
             return true;
@@ -371,7 +510,17 @@ Result Engine::Poll(std::size_t byte_budget) {
             return result;
         } else if (emitted) {
             if (state.seeking) {
-                if (!(state.anchor < token.after)) continue;
+                if (!(state.anchor < token.after)) {
+                    if (token.codepoint == 0x3000 &&
+                        (token.paragraph || state.paragraph_start_pending)) {
+                        state.paragraph_start_pending = true;
+                        state.paragraph_cjk_indent = true;
+                    } else if (token.codepoint != ' ') {
+                        state.paragraph_start_pending = false;
+                        state.paragraph_cjk_indent = false;
+                    }
+                    continue;
+                }
                 state.seeking = false;
                 if (token.start < state.work.start) state.work.start = token.start;
             }
