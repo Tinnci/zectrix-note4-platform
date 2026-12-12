@@ -3,7 +3,11 @@ set -euo pipefail
 root_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 work_dir=$(mktemp -d)
 trap 'rm -rf "$work_dir"' EXIT
-"${CXX:-c++}" -std=c++17 -Wall -Wextra -Werror -pedantic -pthread \
+flags=(-Wall -Wextra -Werror -pedantic -pthread)
+if [ "${NOTE4_EDGE_SANITIZE:-0}" = 1 ]; then
+  flags+=(-g "-fsanitize=address,undefined" -fno-omit-frame-pointer)
+fi
+"${CXX:-c++}" -std=c++17 "${flags[@]}" \
   -I"$root_dir/components/note4_log/include" \
   -I"$root_dir/tools/host_include" \
   -I"$root_dir/components/note4_connectivity/include" \

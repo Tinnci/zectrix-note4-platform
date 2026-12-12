@@ -45,8 +45,6 @@ data class GattSnapshot(
     val retryable: Boolean = false,
 )
 
-@SuppressLint("MissingPermission")
-@Suppress("DEPRECATION")
 class BleGattClient(
     context: Context,
     private val listener: (GattSnapshot) -> Unit,
@@ -108,6 +106,7 @@ class BleGattClient(
     }
 
     @Synchronized
+    @SuppressLint("MissingPermission")
     private fun handleBondChanged(intent: Intent?) {
         if (intent?.action != BluetoothDevice.ACTION_BOND_STATE_CHANGED) return
         val device = if (Build.VERSION.SDK_INT >= 33) {
@@ -154,6 +153,7 @@ class BleGattClient(
 
     /** Connect only when no connection attempt or live transport is active. */
     @Synchronized
+    @SuppressLint("MissingPermission")
     fun connect(device: BluetoothDevice): Boolean {
         if (state == GattState.CONNECTING || state == GattState.DISCOVERING ||
             state == GattState.SUBSCRIBING || state == GattState.VERIFYING_LINK ||
@@ -173,6 +173,7 @@ class BleGattClient(
         sessionId = sessionSequence.updateAndGet { if (it == Int.MAX_VALUE) 1 else it + 1 }
         report(GattState.CONNECTING, "Connecting to approved Note4")
         gatt = try {
+            @Suppress("DEPRECATION")
             device.connectGatt(applicationContext, false, this, BluetoothDevice.TRANSPORT_LE)
         } catch (_: Exception) { null }
         if (gatt == null) {
@@ -239,6 +240,7 @@ class BleGattClient(
     }
 
     @Synchronized
+    @SuppressLint("MissingPermission")
     override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
         if (gatt !== this.gatt) {
             event("stale_callback", "kind=connection_state")
@@ -280,6 +282,7 @@ class BleGattClient(
     }
 
     @Synchronized
+    @SuppressLint("MissingPermission")
     override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
         if (gatt !== this.gatt) return
         if (status != BluetoothGatt.GATT_SUCCESS) {
@@ -301,6 +304,7 @@ class BleGattClient(
     }
 
     @Synchronized
+    @SuppressLint("MissingPermission")
     override fun onDescriptorWrite(gatt: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
         if (gatt !== this.gatt || descriptor.uuid != CCCD_UUID) return
         if (status != BluetoothGatt.GATT_SUCCESS) {
@@ -321,6 +325,7 @@ class BleGattClient(
         }
     }
 
+    @SuppressLint("MissingPermission")
     private fun startVerification(gatt: BluetoothGatt) {
         if (gatt !== this.gatt || !notificationsEnabled || gatt.device.bondState != BluetoothDevice.BOND_BONDED) return
         if (state != GattState.SUBSCRIBING && state != GattState.PAIRING) return
@@ -357,6 +362,7 @@ class BleGattClient(
     }
 
     @Deprecated("Used on Android 12")
+    @Suppress("DEPRECATION")
     override fun onCharacteristicChanged(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
         receive(gatt, characteristic, characteristic.value ?: return)
     }
@@ -461,6 +467,7 @@ class BleGattClient(
         pumpWrite(gatt)
     }
 
+    @SuppressLint("MissingPermission")
     private fun closeInternal(report: Boolean) {
         val previous = gatt
         gatt = null
@@ -577,15 +584,20 @@ class BleGattClient(
         report(GattState.FAULT, detail, retryable)
     }
 
+    @SuppressLint("MissingPermission")
     private fun writeDescriptor(gatt: BluetoothGatt, descriptor: BluetoothGattDescriptor): Boolean =
         if (Build.VERSION.SDK_INT >= 33) {
             gatt.writeDescriptor(descriptor, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE) ==
                 BluetoothStatusCodes.SUCCESS
         } else {
-            descriptor.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-            gatt.writeDescriptor(descriptor)
+            @Suppress("DEPRECATION")
+            run {
+                descriptor.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                gatt.writeDescriptor(descriptor)
+            }
         }
 
+    @SuppressLint("MissingPermission")
     private fun writeCharacteristic(
         gatt: BluetoothGatt,
         characteristic: BluetoothGattCharacteristic,
@@ -595,9 +607,12 @@ class BleGattClient(
             characteristic, value, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT,
         ) == BluetoothStatusCodes.SUCCESS
     } else {
-        characteristic.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-        characteristic.value = value
-        gatt.writeCharacteristic(characteristic)
+        @Suppress("DEPRECATION")
+        run {
+            characteristic.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+            characteristic.value = value
+            gatt.writeCharacteristic(characteristic)
+        }
     }
 
     private fun report(newState: GattState, detail: String, retryable: Boolean = false) {
