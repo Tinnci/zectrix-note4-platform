@@ -756,14 +756,15 @@ void TestGray2() {
         assert(inspection.bits_per_pixel == 2 && inspection.framebuffer_bytes == 30000 &&
                !service->CanUsePartial());
         const auto sample = Latest(*service);
-        assert(sample.kind == RefreshKind::kFull2Bpp && sample.waveform_triggers == 6 &&
-               sample.ram_bytes == 180000);
+        assert(sample.kind == RefreshKind::kFull2Bpp &&
+               sample.waveform_triggers == 1 + ssd2683_waveform::kVendorGray4RenderPassCount &&
+               sample.ram_bytes == 30000 * (1 + ssd2683_waveform::kVendorGray4RenderPassCount));
         std::vector<std::vector<uint8_t>> before;
         for (const auto& packet : packets)
             if (packet.command == 0x10)
                 before.push_back(packet.data);
-        note4_epd_calibration_t profile;
-        assert(service->ReadCalibration(&profile) == ESP_OK);
+        assert(before.size() == 1 + ssd2683_waveform::kVendorGray4RenderPassCount);
+        std::vector<uint8_t> rotated_gray(30000, 0);
         const int width = direction >= 2 ? 300 : 400, height = direction >= 2 ? 400 : 300;
         for (int y = 0; y < height; ++y)
             for (int x = 0; x < width; ++x) {
@@ -775,18 +776,15 @@ void TestGray2() {
                     dy = 299 - dy;
                 }
                 const auto to = static_cast<std::size_t>(dy) * 400 + dx;
-                const auto level = note4_epd_calibration_quantize(&profile, (tone * 1000 + 1) / 3);
-                expanded[to / 2] |= level << ((to % 2) ? 0 : 4);
+                rotated_gray[to / 4] |= static_cast<uint8_t>(tone << (6 - 2 * (to % 4)));
             }
-        ClearTraffic();
-        assert(service->SetOrientation(DisplayOrientation::Standard) == ESP_OK);
-        assert(service->Present4Bpp(DisplayIntent::Quality, expanded.data(), expanded.size()) ==
-               ESP_OK);
-        std::size_t index = 0;
-        for (const auto& packet : packets)
-            if (packet.command == 0x10)
-                assert(index < before.size() && packet.data == before[index++]);
-        assert(index == before.size() && index == 6);
+        for (std::size_t pass = 0; pass < ssd2683_waveform::kVendorGray4RenderPassCount; ++pass) {
+            const auto& packet_data = before[1 + pass];
+            assert(packet_data.size() == rotated_gray.size());
+            for (std::size_t i = 0; i < rotated_gray.size(); ++i)
+                assert(packet_data[i] == ssd2683_waveform::kPackedGray4Codes[pass][rotated_gray[i]]);
+        }
+        (void)expanded;
     }
 }
 
@@ -949,8 +947,10 @@ void TestGrayTimeoutRecovery() {
     for (bool two_bit : {false, true}) {
         for (bool batch : {false, true}) {
             // Refresh 1 is the required white preclear; later ones are gray passes.
-            for (unsigned phase = 1; phase <= 1 + ssd2683_waveform::kVendorGray16RenderPassCount;
-                 ++phase) {
+            const unsigned max_phase =
+                1 + (two_bit ? ssd2683_waveform::kVendorGray4RenderPassCount
+                             : ssd2683_waveform::kVendorGray16RenderPassCount);
+            for (unsigned phase = 1; phase <= max_phase; ++phase) {
                 Reset();
                 auto service = CreateService();
                 if (batch)
