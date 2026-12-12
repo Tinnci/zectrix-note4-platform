@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <memory>
 #include <new>
 
 #include "esp_heap_caps.h"
@@ -18,6 +19,12 @@ namespace {
 constexpr char kTag[] = "epd";
 constexpr int kWidth = NOTE4_EPD_PANEL_WIDTH;
 constexpr int kHeight = NOTE4_EPD_PANEL_HEIGHT;
+static_assert(kWidth % NOTE4_EPD_TILE_COLUMNS == 0,
+              "EPD panel width must be divisible by tile columns");
+static_assert(kHeight % NOTE4_EPD_TILE_ROWS == 0,
+              "EPD panel height must be divisible by tile rows");
+constexpr int kTileWidth = kWidth / NOTE4_EPD_TILE_COLUMNS;
+constexpr int kTileHeight = kHeight / NOTE4_EPD_TILE_ROWS;
 constexpr int kBwStride = kWidth / 8;
 constexpr int kNativeStride = kWidth / 4;
 constexpr size_t kMaxTransferSize = 1024;
@@ -40,6 +47,15 @@ private:
     SemaphoreHandle_t mutex_ = nullptr;
     bool locked_ = false;
 };
+
+struct HeapCapsDeleter {
+    void operator()(uint8_t* ptr) const noexcept {
+        if (ptr != nullptr) {
+            heap_caps_free(ptr);
+        }
+    }
+};
+using HeapCapsBuffer = std::unique_ptr<uint8_t, HeapCapsDeleter>;
 
 uint8_t ReadPackedBit(const uint8_t* data, size_t stride, int x, int y) {
     return static_cast<uint8_t>((data[static_cast<size_t>(y) * stride + x / 8] >>
@@ -81,8 +97,8 @@ struct note4_epd_t {
     note4_epd_config_t config = {};
     spi_device_handle_t spi = nullptr;
     SemaphoreHandle_t mutex = nullptr;
-    uint8_t* shadow = nullptr;
-    uint8_t* dma_buffer = nullptr;
+    HeapCapsBuffer shadow;
+    HeapCapsBuffer dma_buffer;
     bool owns_bus = false;
     bool bus_initialized = false;
     bool receive_mode = false;
@@ -101,7 +117,7 @@ struct note4_epd_t {
         note4_epd_diff_t result{};
         int left = rect.width, right = -1, top = rect.height, bottom = -1;
         for (int y = 0; y < rect.height; ++y) {
-            const auto* old_row = shadow + static_cast<size_t>(rect.y + y) * kBwStride;
+            const auto* old_row = shadow.get() + static_cast<size_t>(rect.y + y) * kBwStride;
             const auto* new_row = pixels + static_cast<size_t>(y) * stride;
             for (size_t column = 0; column < stride; ++column) {
                 const int x = static_cast<int>(column) * 8;
@@ -116,13 +132,14 @@ struct note4_epd_t {
                 if (difference == 0) continue;
                 changed_pixels += __builtin_popcount(static_cast<unsigned>(difference));
                 if (count_transitions) {
-                    // A packed byte can cross one 80-pixel tile boundary.
+                    // A packed byte can cross one tile boundary.
                     for (int bit = 0; bit < valid_bits;) {
                         const int absolute_x = rect.x + x + bit;
-                        const int bits = std::min(valid_bits - bit, 80 - absolute_x % 80);
+                        const int bits = std::min(valid_bits - bit, kTileWidth - absolute_x % kTileWidth);
                         const auto segment = static_cast<uint8_t>(0xffu << (8 - bits)) >> bit;
                         const unsigned changed = difference & segment;
-                        auto& tile = result.tiles[((rect.y + y) / 75) * NOTE4_EPD_TILE_COLUMNS + absolute_x / 80];
+                        auto& tile = result.tiles[((rect.y + y) / kTileHeight) * NOTE4_EPD_TILE_COLUMNS +
+                                                  absolute_x / kTileWidth];
                         const auto rising = __builtin_popcount(changed & new_row[column]);
                         tile.black_to_white += rising;
                         tile.white_to_black += __builtin_popcount(changed) - rising;
@@ -217,11 +234,11 @@ struct note4_epd_t {
                 transaction.flags = SPI_TRANS_USE_TXDATA;
                 std::memcpy(transaction.tx_data, data + offset, chunk);
             } else {
-                if (dma_buffer == nullptr) {
+                if (!dma_buffer) {
                     return ESP_ERR_INVALID_STATE;
                 }
-                std::memcpy(dma_buffer, data + offset, chunk);
-                transaction.tx_buffer = dma_buffer;
+                std::memcpy(dma_buffer.get(), data + offset, chunk);
+                transaction.tx_buffer = dma_buffer.get();
             }
             const esp_err_t err = spi_device_polling_transmit(spi, &transaction);
             if (err != ESP_OK) {
@@ -652,18 +669,16 @@ extern "C" esp_err_t note4_epd_new(const note4_epd_config_t* config,
         return ESP_ERR_NO_MEM;
     }
     epd->mutex = xSemaphoreCreateMutex();
-    epd->shadow = static_cast<uint8_t*>(
-        heap_caps_malloc(NOTE4_EPD_1BPP_FRAME_BYTES, MALLOC_CAP_8BIT));
-    epd->dma_buffer = static_cast<uint8_t*>(heap_caps_malloc(
-        kMaxTransferSize, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
-    if (epd->mutex == nullptr || epd->shadow == nullptr || epd->dma_buffer == nullptr) {
+    epd->shadow.reset(static_cast<uint8_t*>(
+        heap_caps_malloc(NOTE4_EPD_1BPP_FRAME_BYTES, MALLOC_CAP_8BIT)));
+    epd->dma_buffer.reset(static_cast<uint8_t*>(heap_caps_malloc(
+        kMaxTransferSize, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL)));
+    if (epd->mutex == nullptr || !epd->shadow || !epd->dma_buffer) {
         if (epd->mutex != nullptr) vSemaphoreDelete(epd->mutex);
-        if (epd->shadow != nullptr) heap_caps_free(epd->shadow);
-        if (epd->dma_buffer != nullptr) heap_caps_free(epd->dma_buffer);
         delete epd;
         return ESP_ERR_NO_MEM;
     }
-    std::memset(epd->shadow, 0xFF, NOTE4_EPD_1BPP_FRAME_BYTES);
+    std::memset(epd->shadow.get(), 0xFF, NOTE4_EPD_1BPP_FRAME_BYTES);
 
     gpio_config_t output = {};
     output.pin_bit_mask = (1ULL << config->pin_cs) | (1ULL << config->pin_dc) |
@@ -689,8 +704,6 @@ extern "C" esp_err_t note4_epd_new(const note4_epd_config_t* config,
         if (epd->spi != nullptr) spi_bus_remove_device(epd->spi);
         if (epd->owns_bus && epd->bus_initialized) spi_bus_free(config->spi_host);
         vSemaphoreDelete(epd->mutex);
-        heap_caps_free(epd->shadow);
-        heap_caps_free(epd->dma_buffer);
         delete epd;
         return err;
     }
@@ -702,37 +715,43 @@ extern "C" esp_err_t note4_epd_del(note4_epd_handle_t handle) {
     if (handle == nullptr) {
         return ESP_ERR_INVALID_ARG;
     }
-    esp_err_t result = handle->PowerOffLocked();
-    uint64_t idle_pins = (1ULL << handle->config.pin_cs) |
-                         (1ULL << handle->config.pin_dc) |
-                         (1ULL << handle->config.pin_reset) |
-                         (1ULL << handle->config.pin_busy);
-    if (handle->spi != nullptr) {
-        const esp_err_t err = spi_bus_remove_device(handle->spi);
-        if (result == ESP_OK) result = err;
-        handle->spi = nullptr;
-    }
-    if (handle->owns_bus && handle->bus_initialized) {
-        const esp_err_t err = spi_bus_free(handle->config.spi_host);
-        if (result == ESP_OK) result = err;
-        if (err == ESP_OK) {
-            idle_pins |= (1ULL << handle->config.pin_mosi) |
-                         (1ULL << handle->config.pin_sclk);
+    esp_err_t result = ESP_OK;
+    {
+        MutexGuard guard(handle->mutex);
+        if (!guard.locked()) {
+            return ESP_ERR_TIMEOUT;
         }
+        result = handle->PowerOffLocked();
+        uint64_t idle_pins = (1ULL << handle->config.pin_cs) |
+                             (1ULL << handle->config.pin_dc) |
+                             (1ULL << handle->config.pin_reset) |
+                             (1ULL << handle->config.pin_busy);
+        if (handle->spi != nullptr) {
+            const esp_err_t err = spi_bus_remove_device(handle->spi);
+            if (result == ESP_OK) result = err;
+            handle->spi = nullptr;
+        }
+        if (handle->owns_bus && handle->bus_initialized) {
+            const esp_err_t err = spi_bus_free(handle->config.spi_host);
+            if (result == ESP_OK) result = err;
+            if (err == ESP_OK) {
+                idle_pins |= (1ULL << handle->config.pin_mosi) |
+                             (1ULL << handle->config.pin_sclk);
+            }
+            handle->bus_initialized = false;
+        }
+        // Released pins must not feed an unpowered panel through its signal lines.
+        // Keep a borrowed SPI bus configured for its remaining devices.
+        gpio_config_t idle = {};
+        idle.pin_bit_mask = idle_pins;
+        idle.mode = GPIO_MODE_DISABLE;
+        idle.pull_up_en = GPIO_PULLUP_DISABLE;
+        idle.pull_down_en = GPIO_PULLDOWN_DISABLE;
+        idle.intr_type = GPIO_INTR_DISABLE;
+        const esp_err_t gpio_error = gpio_config(&idle);
+        if (result == ESP_OK) result = gpio_error;
     }
-    // Released pins must not feed an unpowered panel through its signal lines.
-    // Keep a borrowed SPI bus configured for its remaining devices.
-    gpio_config_t idle = {};
-    idle.pin_bit_mask = idle_pins;
-    idle.mode = GPIO_MODE_DISABLE;
-    idle.pull_up_en = GPIO_PULLUP_DISABLE;
-    idle.pull_down_en = GPIO_PULLDOWN_DISABLE;
-    idle.intr_type = GPIO_INTR_DISABLE;
-    const esp_err_t gpio_error = gpio_config(&idle);
-    if (result == ESP_OK) result = gpio_error;
     vSemaphoreDelete(handle->mutex);
-    heap_caps_free(handle->shadow);
-    heap_caps_free(handle->dma_buffer);
     delete handle;
     return result;
 }
@@ -775,7 +794,7 @@ extern "C" esp_err_t note4_epd_copy_shadow(note4_epd_handle_t handle,
     MutexGuard guard(handle->mutex);
     if (!guard.locked()) return ESP_ERR_TIMEOUT;
     if (!handle->shadow_valid) return ESP_ERR_INVALID_STATE;
-    std::memcpy(destination, handle->shadow + offset, size);
+    std::memcpy(destination, handle->shadow.get() + offset, size);
     return ESP_OK;
 }
 
@@ -820,7 +839,7 @@ extern "C" esp_err_t note4_epd_refresh_full_1bpp(note4_epd_handle_t handle,
         err = handle->WriteOtpFrame(framebuffer);
     }
     if (err == ESP_OK) {
-        std::memcpy(handle->shadow, framebuffer, framebuffer_size);
+        std::memcpy(handle->shadow.get(), framebuffer, framebuffer_size);
         handle->shadow_valid = true;
     } else {
         handle->shadow_valid = false;
@@ -872,7 +891,7 @@ extern "C" esp_err_t note4_epd_refresh_partial_1bpp(
     for (int y = y0; err == ESP_OK && y <= y1; ++y) {
         std::fill_n(line.begin(), output_stride, 0);
         for (int x = x0; x <= x1; ++x) {
-            const uint8_t old_pixel = ReadPackedBit(handle->shadow, kBwStride, x, y);
+            const uint8_t old_pixel = ReadPackedBit(handle->shadow.get(), kBwStride, x, y);
             uint8_t new_pixel = old_pixel;
             if (x >= rect->x && x < rect->x + rect->width) {
                 new_pixel = ReadPackedBit(pixels, source_stride, x - rect->x, y - rect->y);
@@ -888,7 +907,7 @@ extern "C" esp_err_t note4_epd_refresh_partial_1bpp(
     if (err == ESP_OK) {
         for (int y = dirty.y; y < dirty.y + dirty.height; ++y) {
             for (int x = dirty.x; x < dirty.x + dirty.width; ++x) {
-                WritePackedBit(handle->shadow, kBwStride, x, y,
+                WritePackedBit(handle->shadow.get(), kBwStride, x, y,
                                ReadPackedBit(pixels, source_stride, x - rect->x, y - rect->y));
             }
         }

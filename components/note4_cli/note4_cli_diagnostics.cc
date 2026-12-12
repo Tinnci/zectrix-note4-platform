@@ -143,6 +143,13 @@ template <typename T> bool Number(const char* text, T* result) {
     return parsed.ec == std::errc{} && parsed.ptr == end;
 }
 
+template <std::size_t N>
+bool CopyBoundedText(std::array<char, N>* dst, const char* src) {
+    if (dst == nullptr || src == nullptr) return false;
+    const int written = std::snprintf(dst->data(), dst->size(), "%s", src);
+    return written >= 0 && static_cast<std::size_t>(written) < dst->size();
+}
+
 const char* OrientationName(uint8_t value) {
     constexpr const char* names[] = {"landscape", "landscape-inverted", "portrait", "portrait-inverted"};
     return value < std::size(names) ? names[value] : "unknown";
@@ -352,8 +359,8 @@ ExecuteStatus DiagnosticExecutor::Execute(const Invocation& invocation,
         case Handler::kDisplayModelSet: {
             if (arguments < 2 || arguments > 8)
                 return ExecuteStatus::kInvalidArguments;
-            std::snprintf(request.text1.data(), request.text1.size(), "%s",
-                          invocation[resolution.argument_index]);
+            if (!CopyBoundedText(&request.text1, invocation[resolution.argument_index]))
+                return ExecuteStatus::kInvalidArguments;
             request.cursor = arguments - 1;
             for (std::size_t i = 0; i < request.cursor; ++i)
                 if (!Number(invocation[resolution.argument_index + 1 + i], &request.values[i]))
@@ -416,17 +423,26 @@ ExecuteStatus DiagnosticExecutor::Execute(const Invocation& invocation,
         }
         case Handler::kWifiSet: case Handler::kEdgeSource:
             if (arguments != 2) return ExecuteStatus::kInvalidArguments;
-            std::snprintf(request.text1.data(), request.text1.size(), "%s", invocation[resolution.argument_index]);
-            std::snprintf(request.text2.data(), request.text2.size(), "%s", invocation[resolution.argument_index + 1]);
-            if (handler == Handler::kWifiSet && (std::strlen(request.text1.data()) > 32 || !request.text1[0])) return ExecuteStatus::kInvalidArguments;
+            if (!CopyBoundedText(&request.text1, invocation[resolution.argument_index]) ||
+                !CopyBoundedText(&request.text2, invocation[resolution.argument_index + 1])) {
+                ClearRequestSecrets(&request);
+                return ExecuteStatus::kInvalidArguments;
+            }
+            if (handler == Handler::kWifiSet && (std::strlen(request.text1.data()) > 32 || !request.text1[0])) {
+                ClearRequestSecrets(&request);
+                return ExecuteStatus::kInvalidArguments;
+            }
             if (handler == Handler::kEdgeSource && (std::strlen(request.text1.data()) >= 64 || std::strlen(request.text2.data()) >= 64)) return ExecuteStatus::kInvalidArguments;
             request.config = handler == Handler::kWifiSet ? ControlRequest::Config::WifiSet : ControlRequest::Config::EdgeSource;
             request.operation = ControlOperation::kConnectivityConfigure;
             break;
         case Handler::kEdgeToken:
             if (arguments != 1) return ExecuteStatus::kInvalidArguments;
-            if (std::strcmp(invocation[resolution.argument_index], "-") != 0)
-                std::snprintf(request.text1.data(), request.text1.size(), "%s", invocation[resolution.argument_index]);
+            if (std::strcmp(invocation[resolution.argument_index], "-") != 0 &&
+                !CopyBoundedText(&request.text1, invocation[resolution.argument_index])) {
+                ClearRequestSecrets(&request);
+                return ExecuteStatus::kInvalidArguments;
+            }
             request.config = ControlRequest::Config::EdgeToken;
             request.operation = ControlOperation::kConnectivityConfigure;
             break;

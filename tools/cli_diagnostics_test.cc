@@ -525,6 +525,44 @@ void TestReflectionAndConfirmation() {
     assert(token_confirm.find("0123456789abcdef") == std::string::npos);
     Run(executor, dispatcher, token_confirm.c_str());
     assert(owner.last_request.config == ControlRequest::Config::EdgeToken);
+
+    // Boundary lengths: 64-char passphrase and 64-char edge token fit without truncation.
+    const std::string max_passphrase(64, 'p');
+    const auto max_wifi_confirm = Confirmation(
+        executor, (std::string("connectivity wifi-set test-network ") + max_passphrase).c_str());
+    Run(executor, dispatcher, max_wifi_confirm.c_str());
+    assert(owner.last_request.config == ControlRequest::Config::WifiSet &&
+           std::strcmp(owner.last_request.text2.data(), max_passphrase.c_str()) == 0);
+    const std::string max_token(64, 't');
+    const auto max_token_confirm =
+        Confirmation(executor, (std::string("connectivity token ") + max_token).c_str());
+    Run(executor, dispatcher, max_token_confirm.c_str());
+    assert(owner.last_request.config == ControlRequest::Config::EdgeToken &&
+           std::strcmp(owner.last_request.text1.data(), max_token.c_str()) == 0);
+
+    // Overlong (>64-char) passphrases and edge tokens must be rejected, never silently truncated.
+    {
+        Invocation parsed;
+        const std::string overlong_wifi =
+            std::string("connectivity wifi-set test-network ") + std::string(65, 'p');
+        assert(ParseLine(overlong_wifi.c_str(), overlong_wifi.size(), &parsed) ==
+               ParseStatus::kTokenTooLong);
+        const std::string overlong_token =
+            std::string("connectivity token ") + std::string(65, 't');
+        assert(ParseLine(overlong_token.c_str(), overlong_token.size(), &parsed) ==
+               ParseStatus::kTokenTooLong);
+        BoundedOutput err_out;
+        const std::string overlong_ssid =
+            std::string("connectivity wifi-set ") + std::string(33, 's') + " pass";
+        assert(executor.Execute(Parse(overlong_ssid.c_str()), &err_out) ==
+               ExecuteStatus::kInvalidArguments);
+        err_out.Clear();
+        const std::string overlong_host =
+            std::string("connectivity source ") + std::string(64, 'h') + " /path";
+        assert(executor.Execute(Parse(overlong_host.c_str()), &err_out) ==
+               ExecuteStatus::kInvalidArguments);
+        assert(!dispatcher.Dispatch());
+    }
     const auto bthome_confirm = Confirmation(executor, "connectivity bthome 1");
     Run(executor, dispatcher, bthome_confirm.c_str());
     assert(owner.last_request.config == ControlRequest::Config::EdgeTelemetry && owner.last_request.values[0] == 1);

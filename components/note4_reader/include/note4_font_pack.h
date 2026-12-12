@@ -178,6 +178,8 @@ public:
         decompress_ctx_ = user_ctx;
     }
 
+    bool valid() const { return slots_ && hash_table_ && pixel_pool_ && max_entries_ > 0; }
+
     // Returns pointer to cached glyph (valid until evicted by a later Get() call),
     // or nullptr if codepoint is not present in face or decode fails.
     const CachedGlyph* Get(const FontFaceView& face, uint32_t codepoint);
