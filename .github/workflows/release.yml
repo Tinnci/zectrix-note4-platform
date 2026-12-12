@@ -69,7 +69,7 @@ jobs:
           RELEASE_VERSION: ${{ needs.metadata.outputs.version }}
           RELEASE_PROFILE: ${{ matrix.profile }}
         with:
-          esp_idf_version: v5.5.2
+          esp_idf_version: v6.1.1
           target: esp32s3
           extra_docker_args: -e RELEASE_VERSION -e RELEASE_PROFILE
           command: |
