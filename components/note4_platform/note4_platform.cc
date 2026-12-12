@@ -1,7 +1,9 @@
 #include "note4_platform.h"
 
 #include <cassert>
+#include <memory>
 #include <new>
+#include <type_traits>
 #include <utility>
 
 #include "esp_system.h"
@@ -39,11 +41,11 @@ namespace note4 {
 namespace {
 // Keep legacy factories and hardware ownership in the composition root. The
 // bindings are members of Impl, so lifecycle adaptation adds no allocations.
-template <typename Interface, typename Owner>
+template <typename Interface, typename Owner, typename Storage = std::unique_ptr<Interface>>
 class ServiceBinding final : public ServiceProvider<Interface> {
 public:
     using Operation = esp_err_t (*)(Owner&);
-    ServiceBinding(Owner& owner, Interface*& instance, Operation init,
+    ServiceBinding(Owner& owner, Storage& instance, Operation init,
                    Operation start = nullptr, Operation stop = nullptr)
         : owner_(owner), instance_(instance), init_(init), start_(start), stop_(stop) {}
 
@@ -51,16 +53,34 @@ public:
     esp_err_t Start() override { return start_ ? start_(owner_) : ESP_OK; }
     esp_err_t Stop() override {
         if (stop_) return stop_(owner_);
-        delete std::exchange(instance_, nullptr);
+        if constexpr (std::is_pointer_v<Storage>) {
+            instance_ = nullptr;
+        } else {
+            instance_.reset();
+        }
         return ESP_OK;
     }
-    Interface* GetInterface() override { return instance_; }
+    Interface* GetInterface() override {
+        if constexpr (std::is_pointer_v<Storage>) {
+            return instance_;
+        } else {
+            return instance_.get();
+        }
+    }
 
 private:
     Owner& owner_;
-    Interface*& instance_;
+    Storage& instance_;
     Operation init_, start_, stop_;
 };
+
+template <typename T, typename Factory>
+esp_err_t Adopt(std::unique_ptr<T>& target, Factory&& factory) {
+    T* raw = nullptr;
+    const esp_err_t err = factory(&raw);
+    target.reset(raw);
+    return err;
+}
 }  // namespace
 
 struct Platform::Impl {
@@ -78,29 +98,29 @@ struct Platform::Impl {
 #endif
     Note4Board board;
 #if CONFIG_NOTE4_ENABLE_CONNECTIVITY
-    nfc::NfcService* nfc_service = nullptr;
-    connectivity::ConnectivityService* connectivity = nullptr;
+    std::unique_ptr<nfc::NfcService> nfc_service;
+    std::unique_ptr<connectivity::ConnectivityService> connectivity;
 #endif
-    input::InputService* input = nullptr;
-    power::PowerService* power = nullptr;
-    time::TimeService* time = nullptr;
-    storage::StorageService* storage = nullptr;
-    system::SystemService* system = nullptr;
-    display::DisplayService* display = nullptr;
-    Note4SelfTest* diagnostics = nullptr;
+    std::unique_ptr<input::InputService> input;
+    std::unique_ptr<power::PowerService> power;
+    std::unique_ptr<time::TimeService> time;
+    std::unique_ptr<storage::StorageService> storage;
+    std::unique_ptr<system::SystemService> system;
+    std::unique_ptr<display::DisplayService> display;
+    std::unique_ptr<Note4SelfTest> diagnostics;
 #if CONFIG_NOTE4_ENABLE_USB_HOST
     host::Channel host_channel;
     host::Protocol host_protocol{host_channel};
     host::Channel* host_facade = &host_channel;
-    ServiceBinding<host::Channel, Impl> host_binding{
+    ServiceBinding<host::Channel, Impl, host::Channel*> host_binding{
         *this, host_facade, nullptr, nullptr, [](Impl& self) {
             self.host_channel.Disable();
             return ESP_OK;
         }};
 #endif
 #if CONFIG_NOTE4_ENABLE_USB_CLI
-    cli::CliUsbService* cli_usb = nullptr;
-    PlatformDiagnostics* maintenance = nullptr;
+    std::unique_ptr<cli::CliUsbService> cli_usb;
+    std::unique_ptr<PlatformDiagnostics> maintenance;
 #endif
 
     void StopMaintenance() {
@@ -114,7 +134,7 @@ struct Platform::Impl {
     }
 
     static esp_err_t KeepForPowerTransition(Impl&) { return ESP_OK; }
-    ServiceBinding<update::BootGuard, Impl> boot_binding{
+    ServiceBinding<update::BootGuard, Impl, update::BootGuard*> boot_binding{
         *this, boot_facade, [](Impl& self) {
             const auto result = self.boot_facade->BeginBoot();
             if (result != update::Result::kOk) {
@@ -136,7 +156,7 @@ struct Platform::Impl {
         }, nullptr, KeepForPowerTransition};
 #if CONFIG_NOTE4_ENABLE_UPDATE
     update::UpdateService* update_facade = &update;
-    ServiceBinding<update::UpdateService, Impl> update_binding{
+    ServiceBinding<update::UpdateService, Impl, update::UpdateService*> update_binding{
         *this, update_facade, nullptr, nullptr, [](Impl& self) {
             // Stopping a provider must never confirm a trial image or disarm its watchdog.
             self.update.AbortFirmware();
@@ -148,16 +168,29 @@ struct Platform::Impl {
             esp_err_t err = self.board.Init();
 #if CONFIG_NOTE4_ENABLE_CONNECTIVITY
             if (err == ESP_OK && self.board.HasNfc() && self.board.nfc() != nullptr)
-                err = nfc::NfcService::Attach(*self.board.nfc(), &self.nfc_service);
+                err = Adopt(self.nfc_service, [&](nfc::NfcService** out) {
+                    return nfc::NfcService::Attach(*self.board.nfc(), out);
+                });
 #endif
-            if (err == ESP_OK) err = input::InputService::Attach(self.board, &self.input);
+            if (err == ESP_OK)
+                err = Adopt(self.input, [&](input::InputService** out) {
+                    return input::InputService::Attach(self.board, out);
+                });
             return err;
         }, nullptr, KeepForPowerTransition};
     ServiceBinding<power::PowerService, Impl> power_binding{
-        *this, power, [](Impl& self) { return power::PowerService::Attach(self.board, &self.power); },
+        *this, power, [](Impl& self) {
+            return Adopt(self.power, [&](power::PowerService** out) {
+                return power::PowerService::Attach(self.board, out);
+            });
+        },
         nullptr, KeepForPowerTransition};
     ServiceBinding<time::TimeService, Impl> time_binding{
-        *this, time, [](Impl& self) { return time::TimeService::Attach(self.board, &self.time); },
+        *this, time, [](Impl& self) {
+            return Adopt(self.time, [&](time::TimeService** out) {
+                return time::TimeService::Attach(self.board, out);
+            });
+        },
         [](Impl& self) {
             const esp_err_t restored = self.time->Initialize(*self.storage);
             if (restored == ESP_OK)
@@ -168,7 +201,11 @@ struct Platform::Impl {
             return ESP_OK;
         }};
     ServiceBinding<storage::StorageService, Impl> storage_binding{
-        *this, storage, [](Impl& self) { return storage::StorageService::Create(&self.storage); },
+        *this, storage, [](Impl& self) {
+            return Adopt(self.storage, [&](storage::StorageService** out) {
+                return storage::StorageService::Create(out);
+            });
+        },
         [](Impl& self) {
             const auto result = self.storage->Initialize();
             self.health.SetStorageError(result);
@@ -179,14 +216,22 @@ struct Platform::Impl {
             return ESP_OK;
         }};
     ServiceBinding<system::SystemService, Impl> system_binding{
-        *this, system, [](Impl& self) { return system::SystemService::Attach(self.board, &self.system); },
+        *this, system, [](Impl& self) {
+            return Adopt(self.system, [&](system::SystemService** out) {
+                return system::SystemService::Attach(self.board, out);
+            });
+        },
         [](Impl& self) {
             system::SystemSnapshot snapshot;
             if (self.system->ReadSnapshot(&snapshot) == ESP_OK) self.health.SetResetReason(snapshot.reset_reason);
             return ESP_OK;
         }};
     ServiceBinding<display::DisplayService, Impl> display_binding{
-        *this, display, [](Impl& self) { return display::DisplayService::Create(&self.display); },
+        *this, display, [](Impl& self) {
+            return Adopt(self.display, [&](display::DisplayService** out) {
+                return display::DisplayService::Create(out);
+            });
+        },
         [](Impl& self) {
             display::PhysicsParameters model;
             bool model_saved = false;
@@ -215,17 +260,19 @@ struct Platform::Impl {
         }};
     ServiceBinding<Note4SelfTest, Impl> diagnostics_binding{
         *this, diagnostics, [](Impl& self) {
-            self.diagnostics = new (std::nothrow) Note4SelfTest(
-                self.board, *self.input, *self.power, *self.time, *self.storage, *self.system);
+            self.diagnostics.reset(new (std::nothrow) Note4SelfTest(
+                self.board, *self.input, *self.power, *self.time, *self.storage, *self.system));
             return self.diagnostics ? ESP_OK : ESP_ERR_NO_MEM;
         }};
 #if CONFIG_NOTE4_ENABLE_CONNECTIVITY
     ServiceBinding<connectivity::ConnectivityService, Impl> connectivity_binding{
         *this, connectivity, [](Impl& self) {
-            const auto result = connectivity::ConnectivityService::Create(&self.connectivity);
+            connectivity::ConnectivityService* raw = nullptr;
+            const auto result = connectivity::ConnectivityService::Create(&raw);
+            self.connectivity.reset(raw);
             if (result != connectivity::ConnectivityResult::kOk) return ESP_ERR_NO_MEM;
-            self.connectivity->SetNfcService(self.nfc_service);
-            self.connectivity->SetStorageService(self.storage);
+            self.connectivity->SetNfcService(self.nfc_service.get());
+            self.connectivity->SetStorageService(self.storage.get());
             return ESP_OK;
         }, [](Impl& self) {
             // Keep a stopped facade available without starting NimBLE's NVS path.
@@ -238,28 +285,28 @@ struct Platform::Impl {
             }
             return self.connectivity->Initialize() == connectivity::ConnectivityResult::kOk ? ESP_OK : ESP_FAIL;
         }, [](Impl& self) {
-            delete std::exchange(self.connectivity, nullptr);
-            delete std::exchange(self.nfc_service, nullptr);
+            self.connectivity.reset();
+            self.nfc_service.reset();
             return ESP_OK;
         }};
 #endif
 #if CONFIG_NOTE4_ENABLE_USB_CLI
     ServiceBinding<cli::CliUsbService, Impl> maintenance_binding{
         *this, cli_usb, [](Impl& self) {
-            self.maintenance = new (std::nothrow) PlatformDiagnostics(
+            self.maintenance.reset(new (std::nothrow) PlatformDiagnostics(
                 *self.services, *self.system, *self.display, *self.input, *self.time, self.health
 #if CONFIG_NOTE4_ENABLE_USB_HOST
                 , &self.host_protocol
 #endif
-            );
-            if (self.maintenance == nullptr) return ESP_ERR_NO_MEM;
-            self.cli_usb = new (std::nothrow) cli::CliUsbService;
+            ));
+            if (!self.maintenance) return ESP_ERR_NO_MEM;
+            self.cli_usb.reset(new (std::nothrow) cli::CliUsbService);
             return self.cli_usb ? ESP_OK : ESP_ERR_NO_MEM;
         }, [](Impl& self) { return self.cli_usb->Start(&self.maintenance->executor()); },
         [](Impl& self) {
             self.StopMaintenance();
-            delete std::exchange(self.cli_usb, nullptr);
-            delete std::exchange(self.maintenance, nullptr);
+            self.cli_usb.reset();
+            self.maintenance.reset();
             return ESP_OK;
         }};
 #endif
@@ -415,7 +462,7 @@ void Platform::ReleaseServices() {
         NOTE4_LOGW("platform", "service_stop_failed", "error=%d", stopped);
 #if CONFIG_NOTE4_ENABLE_CONNECTIVITY
     // Board initialization can attach NFC before the connectivity provider runs.
-    delete std::exchange(impl_->nfc_service, nullptr);
+    impl_->nfc_service.reset();
 #endif
 }
 
@@ -423,8 +470,8 @@ void Platform::ResetServices() {
     if (impl_ == nullptr) return;
     ReleaseServices();
     services_.Clear();
-    delete impl_->power;
-    delete impl_->input;
+    impl_->power.reset();
+    impl_->input.reset();
     delete impl_;
     impl_ = nullptr;
     initialized_ = false;

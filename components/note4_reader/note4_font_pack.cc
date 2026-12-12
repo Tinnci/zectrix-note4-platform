@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
 #include <new>
 
 namespace note4::reader {
@@ -50,7 +51,8 @@ inline uint64_t HashKey(uint64_t key) {
 
 inline std::size_t NextPow2(std::size_t v) {
     std::size_t p = 1;
-    while (p < v) p <<= 1;
+    constexpr std::size_t kMaxPow2 = (std::numeric_limits<std::size_t>::max() >> 1) + 1;
+    while (p < v && p < kMaxPow2) p <<= 1;
     return p;
 }
 
@@ -357,14 +359,28 @@ GlyphLruCache::GlyphLruCache(std::size_t byte_capacity) {
     // Budget per entry: kMaxGlyphBitmapBytes (pixels) + sizeof(Slot) + ~2 * sizeof(int32_t) (hash)
     const std::size_t per_entry_bytes = kMaxGlyphBitmapBytes + sizeof(Slot) + 2 * sizeof(int32_t);
     max_entries_ = std::max<std::size_t>(1, byte_capacity / per_entry_bytes);
+    if (max_entries_ > std::numeric_limits<std::size_t>::max() / 2 ||
+        max_entries_ > std::numeric_limits<std::size_t>::max() / kMaxGlyphBitmapBytes) {
+        max_entries_ = 0;
+        return;
+    }
     const std::size_t hash_size = NextPow2(max_entries_ * 2);
     hash_mask_ = hash_size - 1;
     capacity_bytes_ = max_entries_ * (kMaxGlyphBitmapBytes + sizeof(Slot)) +
                       hash_size * sizeof(int32_t);
 
-    slots_.reset(new Slot[max_entries_]);
-    hash_table_.reset(new int32_t[hash_size]);
-    pixel_pool_.reset(new uint8_t[max_entries_ * kMaxGlyphBitmapBytes]);
+    slots_.reset(new (std::nothrow) Slot[max_entries_]);
+    hash_table_.reset(new (std::nothrow) int32_t[hash_size]);
+    pixel_pool_.reset(new (std::nothrow) uint8_t[max_entries_ * kMaxGlyphBitmapBytes]);
+    if (!slots_ || !hash_table_ || !pixel_pool_) {
+        slots_.reset();
+        hash_table_.reset();
+        pixel_pool_.reset();
+        max_entries_ = 0;
+        hash_mask_ = 0;
+        capacity_bytes_ = 0;
+        return;
+    }
     Clear();
 }
 
@@ -402,6 +418,7 @@ GlyphCacheStats GlyphLruCache::stats() const {
 }
 
 int32_t GlyphLruCache::FindSlot(uint64_t key) const {
+    if (!valid()) return -1;
     std::size_t bucket = static_cast<std::size_t>(HashKey(key)) & hash_mask_;
     for (std::size_t probe = 0; probe <= hash_mask_; ++probe) {
         const int32_t idx = hash_table_[bucket];
@@ -479,7 +496,7 @@ int32_t GlyphLruCache::AllocateSlot() {
 }
 
 const CachedGlyph* GlyphLruCache::Get(const FontFaceView& face, uint32_t codepoint) {
-    if (!face.valid()) return nullptr;
+    if (!valid() || !face.valid()) return nullptr;
     const uint64_t key = MakeKey(face.face_index(), codepoint);
     const int32_t existing = FindSlot(key);
     if (existing >= 0) {
