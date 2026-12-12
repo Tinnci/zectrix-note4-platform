@@ -147,40 +147,6 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
-  firmware-idf6:
-    name: ESP-IDF 6.0.3 build compatibility
-    if: ${{ !inputs.skip_firmware }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Build Full and Minimal on the second SDK lane
-        uses: espressif/esp-idf-ci-action@e6f5c74232b1ccd4c97ed641f1e48553853f1fd5 # v1.2.0
-        with:
-          esp_idf_version: v6.0.3
-          target: esp32s3
-          command: >-
-            apt-get update &&
-            apt-get install --yes --no-install-recommends jq curl ca-certificates &&
-            curl --fail --silent --show-error --location https://astral.sh/uv/install.sh |
-            env UV_UNMANAGED_INSTALL=/usr/local/bin sh &&
-            tools/build-firmware.sh --profile full &&
-            tools/build-firmware.sh --profile minimal &&
-            tools/capture-build-provenance.sh build-idf6-full
-      - name: Upload SDK 6 build reports
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: idf6-build-reports
-          path: |
-            build-idf6-*/*.json
-            build-idf6-*/dependencies.lock
-            build-idf6-*/build-provenance.txt
-          if-no-files-found: error
-          retention-days: 14
-
   firmware:
     name: ESP32-S3 firmware
     if: ${{ !inputs.skip_firmware }}
@@ -200,16 +166,16 @@ jobs:
         with:
           path: ${{ runner.temp }}/ccache
           key: >-
-            ${{ runner.os }}-esp-idf-v5.5.2-${{
+            ${{ runner.os }}-esp-idf-v6.1.1-${{
             hashFiles('**/CMakeLists.txt', 'dependencies.lock',
             'main/idf_component.yml', 'sdkconfig.defaults', 'partitions.csv') }}
           restore-keys: |
-            ${{ runner.os }}-esp-idf-v5.5.2-
+            ${{ runner.os }}-esp-idf-v6.1.1-
 
       - name: Build firmware and capture provenance
         uses: espressif/esp-idf-ci-action@e6f5c74232b1ccd4c97ed641f1e48553853f1fd5 # v1.2.0
         with:
-          esp_idf_version: v5.5.2
+          esp_idf_version: v6.1.1
           target: esp32s3
           extra_docker_args: >-
             -v ${{ runner.temp }}/ccache:/root/.ccache
@@ -220,19 +186,19 @@ jobs:
             curl --fail --silent --show-error --location https://astral.sh/uv/install.sh |
             env UV_UNMANAGED_INSTALL=/usr/local/bin sh &&
             tools/build-firmware.sh --clean &&
-            idf.py size > build/size-report.txt &&
-            cat build/size-report.txt &&
-            tools/capture-build-provenance.sh
+            idf.py -B build-idf6 size > build-idf6/size-report.txt &&
+            cat build-idf6/size-report.txt &&
+            tools/capture-build-provenance.sh build-idf6
 
       - name: Upload firmware artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: esp32s3-firmware
           path: |
-            build/**/*.bin
-            build/*.elf
-            build/*.map
-            build/build-provenance.txt
-            build/size-report.txt
+            build-idf6/**/*.bin
+            build-idf6/*.elf
+            build-idf6/*.map
+            build-idf6/build-provenance.txt
+            build-idf6/size-report.txt
           if-no-files-found: error
           retention-days: 14
