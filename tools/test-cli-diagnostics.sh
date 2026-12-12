@@ -5,7 +5,12 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 tmp_dir="$(mktemp -d)"
 trap 'rm -rf "$tmp_dir"' EXIT
 
-"${CXX:-c++}" -std=c++17 -Wall -Wextra -Werror -pthread \
+flags=(-Wall -Wextra -Werror -pthread)
+if [ "${NOTE4_CLI_SANITIZE:-0}" = 1 ]; then
+  flags+=(-g "-fsanitize=address,undefined" -fno-omit-frame-pointer)
+fi
+
+"${CXX:-c++}" -std=c++17 "${flags[@]}" \
   -I"$repo_root/components/note4_board/include" \
   -I"$repo_root/components/note4_time/include" \
   -I"$repo_root/components/note4_log/include" \
@@ -30,7 +35,7 @@ trap 'rm -rf "$tmp_dir"' EXIT
 "$tmp_dir/cli_diagnostics_test"
 uv run --no-project "$repo_root/tools/display_telemetry_test.py"
 
-"${CXX:-c++}" -std=c++17 -Wall -Wextra -Werror -pthread \
+"${CXX:-c++}" -std=c++17 "${flags[@]}" \
   -I"$repo_root/components/note4_log/include" \
   -I"$repo_root/tools/host_include" \
   -I"$repo_root/components/note4_log/include" \
@@ -44,7 +49,7 @@ uv run --no-project "$repo_root/tools/display_telemetry_test.py"
 
 "$tmp_dir/cli_log_esp_test"
 
-"${CXX:-c++}" -std=c++17 -Wall -Wextra -Werror -pthread \
+"${CXX:-c++}" -std=c++17 "${flags[@]}" \
   -I"$repo_root/components/note4_log/include" \
   -I"$repo_root/components/note4_cli/include" \
   -I"$repo_root/tools/cli_usb_host_include" \
