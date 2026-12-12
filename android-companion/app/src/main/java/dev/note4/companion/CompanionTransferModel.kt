@@ -24,9 +24,9 @@ import java.util.concurrent.Future
 
 class CompanionTransferModel(application: Application) : AndroidViewModel(application) {
     private val preferences = application.getSharedPreferences("companion", Application.MODE_PRIVATE)
-    var address by mutableStateOf(preferences.getString("transfer_address", "http://192.168.4.1")!!)
+    var address by mutableStateOf(preferences.getString("transfer_address", "http://192.168.4.1") ?: "http://192.168.4.1")
     var code by mutableStateOf("")
-    var city by mutableStateOf(preferences.getString("weather_city", "")!!)
+    var city by mutableStateOf(preferences.getString("weather_city", "") ?: "")
     var busy by mutableStateOf(false)
         private set
     var notice by mutableStateOf("")

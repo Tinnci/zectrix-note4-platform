@@ -5,7 +5,7 @@ repo_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 build_dir="$repo_dir/build"
 build_prefix=build
 size_format=json
-if [[ "${ESP_IDF_VERSION:-5.5}" == 6.* ]]; then
+if [[ "${ESP_IDF_VERSION:-6.1.1}" == 6.* ]]; then
     # Different SDK majors never share CMake cache or generated sdkconfig.
     build_prefix=build-idf6
     build_dir="$repo_dir/$build_prefix"

@@ -402,9 +402,10 @@ AudioCodec* Note4Board::PrepareAudio() {
         if (audio_ == nullptr) return nullptr;
     }
     if (!audio_started_) {
-        audio_->Start();
-        audio_->SetOutputVolume(80);
-        audio_started_ = true;
+        if (audio_->Start()) {
+            audio_->SetOutputVolume(80);
+            audio_started_ = true;
+        }
     }
     return audio_.get();
 }

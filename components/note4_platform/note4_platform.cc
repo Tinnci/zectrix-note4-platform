@@ -280,10 +280,10 @@ struct Platform::Impl {
 #if CONFIG_NOTE4_ENABLE_CONNECTIVITY
         if (err == ESP_OK) err = registry.Register(connectivity_binding);
 #endif
-#if CONFIG_NOTE4_ENABLE_USB_CLI
 #if CONFIG_NOTE4_ENABLE_USB_HOST
         if (err == ESP_OK) err = registry.Register(host_binding);
 #endif
+#if CONFIG_NOTE4_ENABLE_USB_CLI
         if (err == ESP_OK) err = registry.Register(maintenance_binding);
 #endif
         return err;

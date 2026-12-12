@@ -38,18 +38,34 @@ bool AudioCodec::InputData(std::vector<int16_t>& data) {
     return false;
 }
 
-void AudioCodec::Start() {
+bool AudioCodec::Start() {
+    if (!valid()) {
+        NOTE4_LOGW(TAG, "codec_start_invalid", "");
+        return false;
+    }
+
     if (tx_handle_ != nullptr) {
-        ESP_ERROR_CHECK(i2s_channel_enable(tx_handle_));
+        const esp_err_t err = i2s_channel_enable(tx_handle_);
+        if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+            NOTE4_LOGW(TAG, "i2s_tx_enable_failed", "error=%s",
+                       note4::log::Token(esp_err_to_name(err)).c_str());
+            return false;
+        }
     }
 
     if (rx_handle_ != nullptr) {
-        ESP_ERROR_CHECK(i2s_channel_enable(rx_handle_));
+        const esp_err_t err = i2s_channel_enable(rx_handle_);
+        if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+            NOTE4_LOGW(TAG, "i2s_rx_enable_failed", "error=%s",
+                       note4::log::Token(esp_err_to_name(err)).c_str());
+            return false;
+        }
     }
 
     EnableInput(true);
     EnableOutput(true);
     NOTE4_LOGI(TAG, "codec_started", "");
+    return true;
 }
 
 void AudioCodec::SetOutputVolume(int volume) {

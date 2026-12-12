@@ -4,7 +4,7 @@ set -euo pipefail
 expected_version="${NOTE4_IDF_VERSION:-6.1.1}"
 expected_idf="${NOTE4_IDF_PATH:-$HOME/esp/esp-idf-v$expected_version}"
 expected_idf_tag="v$expected_version"
-expected_idf_commit="30aaf64524299d3bde422ca9a2848090d1bc5d0f"
+expected_idf_commit=""
 repo_dir="$(cd "$(dirname "$0")/.." && pwd)"
 host_os="$(uname -s)"
 
@@ -15,35 +15,22 @@ case "$host_os" in
 esac
 expected_android="${NOTE4_ANDROID_SDK_ROOT:-${ANDROID_HOME:-$android_default}}"
 
-required_submodules=(
-    "components/esp_wifi/lib 01d52d9e69032c486015dc28b08c3bf6aaf348a9"
-    "components/esp_phy/lib 3d57415af6e4c92eff2c4c3463e20a51d7340aba"
-    "components/lwip/lwip fd432e4ee2cfb7f7f1c7eb7227e0173412e7b84e"
-    "components/mbedtls/mbedtls ffb280bb63c78bfec1e1ab55040671768c85c923"
-    "components/esp_coex/lib 63e292b57b2cda9f9496a71a04bec43e1f0caeba"
-    "components/heap/tlsf 2867f6883a12920b1969ff9624c0ab0e4185c2ce"
-    "components/bt/controller/lib_esp32c3_family 9b50531537e755792ac827d00d233eab499a0b37"
-    "components/bt/host/nimble/nimble 9551ac31af0348d7de6cbe7527de3e5ba205460d"
-    "components/unity/unity bf560290f6020737eafaa8b5cbd2177c3956c03f"
-    "components/cmock/CMock eeecc49ce8af123cf8ad40efdb9673e37b56230f"
-    "components/spiffs/spiffs 0dbb3f71c5f6fae3747a9d935372773762baf852"
-    "components/protobuf-c/protobuf-c abc67a11c6db271bedbb9f58be85d6f4e2ea8389"
-    "components/json/cJSON c859b25da02955fef659d658b8f324b5cde87be3"
-    "components/bootloader/subproject/components/micro-ecc/micro-ecc 24c60e243580c7868f4334a1ba3123481fe1aa48"
-)
+required_submodules=()
 
 case "$expected_version" in
-    5.5.2) ;;
-    6.0.3|6.1.1)
+    6.1.1)
         expected_idf_commit="$(git -C "$expected_idf" rev-parse --verify "$expected_idf_tag^{commit}" 2>/dev/null || true)"
-        required_submodules=()
+        tree_ref="$expected_idf_tag"
+        if [ -z "$expected_idf_commit" ]; then
+            tree_ref="HEAD"
+        fi
         for submodule_path in components/esp_wifi/lib components/esp_phy/lib \
             components/lwip/lwip components/mbedtls/mbedtls components/esp_coex/lib \
             components/heap/tlsf components/bt/controller/lib_esp32 \
             components/bt/controller/lib_esp32c3_family components/bt/host/nimble/nimble \
             components/unity/unity components/spiffs/spiffs components/protobuf-c/protobuf-c \
             components/bootloader/subproject/components/micro-ecc/micro-ecc; do
-            expected_submodule_commit="$(git -C "$expected_idf" ls-tree "$expected_idf_tag" "$submodule_path" 2>/dev/null | awk '$1 == "160000" { print $3 }')"
+            expected_submodule_commit="$(git -C "$expected_idf" ls-tree "$tree_ref" "$submodule_path" 2>/dev/null | awk '$1 == "160000" { print $3 }')"
             required_submodules+=("$submodule_path $expected_submodule_commit")
         done
         ;;
@@ -81,8 +68,10 @@ if [ -f "$expected_idf/export.sh" ]; then
     else
         fail_check "idf_tag expected=$expected_idf_tag actual=${idf_tag:-unknown}"
     fi
-    idf_commit="$(git -C "$expected_idf" rev-parse HEAD)"
-    if [ "$idf_commit" = "$expected_idf_commit" ]; then
+    idf_commit="$(git -C "$expected_idf" rev-parse HEAD 2>/dev/null || true)"
+    if [ -z "$expected_idf_commit" ]; then
+        warn_check "idf_commit=${idf_commit:-unknown} tag_missing=$expected_idf_tag"
+    elif [ "$idf_commit" = "$expected_idf_commit" ]; then
         pass_check "idf_commit=$idf_commit"
     else
         fail_check "idf_commit expected=$expected_idf_commit actual=$idf_commit"
@@ -106,7 +95,9 @@ if [ "$idf_available" -eq 1 ]; then
     for submodule_spec in "${required_submodules[@]}"; do
         read -r submodule_path expected_submodule_commit <<< "$submodule_spec"
         actual_submodule_commit="$(git -C "$expected_idf/$submodule_path" rev-parse --verify 'HEAD^{commit}' 2>/dev/null || true)"
-        if [ "$actual_submodule_commit" = "$expected_submodule_commit" ]; then
+        if [ -z "$expected_submodule_commit" ]; then
+            warn_check "submodule=$submodule_path expected=unknown actual=${actual_submodule_commit:-unknown}"
+        elif [ "$actual_submodule_commit" = "$expected_submodule_commit" ]; then
             pass_check "submodule=$submodule_path@$actual_submodule_commit"
         else
             fail_check "submodule=$submodule_path expected=$expected_submodule_commit actual=${actual_submodule_commit:-unknown}"

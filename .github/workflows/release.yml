@@ -63,6 +63,20 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Prepare ccache directory
+        run: mkdir -p "${{ runner.temp }}/ccache"
+      - name: Restore compiler cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: >-
+            ${{ runner.os }}-esp-idf-v6.1.1-${{ matrix.profile }}-${{
+            hashFiles('**/CMakeLists.txt', 'dependencies.lock',
+            'main/idf_component.yml', 'sdkconfig.defaults', 'partitions.csv',
+            'tools/profiles/*.defaults') }}
+          restore-keys: |
+            ${{ runner.os }}-esp-idf-v6.1.1-${{ matrix.profile }}-
+            ${{ runner.os }}-esp-idf-v6.1.1-
       - name: Build and package the selected profile
         uses: espressif/esp-idf-ci-action@e6f5c74232b1ccd4c97ed641f1e48553853f1fd5 # v1.2.0
         env:
@@ -71,7 +85,10 @@ jobs:
         with:
           esp_idf_version: v6.1.1
           target: esp32s3
-          extra_docker_args: -e RELEASE_VERSION -e RELEASE_PROFILE
+          extra_docker_args: >-
+            -e RELEASE_VERSION -e RELEASE_PROFILE
+            -v ${{ runner.temp }}/ccache:/root/.ccache
+            -e CCACHE_DIR=/root/.ccache
           command: |
             apt-get update && apt-get install --yes --no-install-recommends jq curl ca-certificates &&
             curl --fail --silent --show-error --location https://astral.sh/uv/install.sh |

@@ -3,7 +3,7 @@
 set -euo pipefail
 repo_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 build_prefix=build
-if [[ "${ESP_IDF_VERSION:-5.5}" == 6.* ]]; then
+if [[ "${ESP_IDF_VERSION:-6.1.1}" == 6.* ]]; then
     build_prefix="build-idf6"
 fi
 version="v$(cat "$repo_dir/version.txt")"
