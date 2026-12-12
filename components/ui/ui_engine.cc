@@ -1,4 +1,5 @@
 #include "note4_locale.h"
+#include "note4_typography.h"
 #include "ui_engine.h"
 #include "focus_indicator.h"
 #include "note4_first_party_app_controllers.h"
@@ -62,6 +63,34 @@ constexpr std::array<Note4TestId, 7> kTestOrder = {
 constexpr std::array<Text, 7> kTestShortNames = {
     Text::TestRf, Text::TestAudio, Text::TestRtc, Text::TestPower,
     Text::TestLed, Text::TestKeys, Text::TestNfc};
+
+bool IsOpeningPunctuation(uint32_t cp) {
+    constexpr uint32_t chars[] = {
+        '(', '[', '{', 0x2018, 0x201c,
+        0x3008, 0x300a, 0x300c, 0x300e, 0x3010, 0x3014,
+        0xff08, 0xff3b, 0xff5b,
+    };
+    for (auto c : chars) if (c == cp) return true;
+    return false;
+}
+
+bool IsClosingPunctuation(uint32_t cp) {
+    constexpr uint32_t chars[] = {
+        ')', ']', '}', ',', '.', ':', ';', '!', '?', 0x00b7,
+        0x2014, 0x2019, 0x201d, 0x2026,
+        0x3001, 0x3002, 0x3009, 0x300b, 0x300d, 0x300f, 0x3011, 0x3015,
+        0xff01, 0xff09, 0xff0c, 0xff0e, 0xff1a, 0xff1b, 0xff1f, 0xff3d, 0xff5d,
+    };
+    for (auto c : chars) if (c == cp) return true;
+    return false;
+}
+
+bool CanBreakBetween(uint32_t left, uint32_t right) {
+    if (IsOpeningPunctuation(left) || IsClosingPunctuation(right) || left == 0xa0 || right == 0xa0)
+        return false;
+    return left == ' ' || right == ' ' || left == '-' ||
+           note4::text::IsCjk(left) || note4::text::IsCjk(right);
+}
 
 }  // namespace
 
@@ -321,8 +350,12 @@ int UiEngine::WrapText(int x, int y, const char* text, int max_width, int line_h
             if (length && canvas_.TextWidth(buffer) > max_width) { overflow = true; break; }
             length += add;
             scan = next;
-            // Latin text breaks after spaces; CJK text may break between any two characters.
-            if (cp == ' ' || cp >= 0x2e80) break_after = scan;
+            // Latin text breaks after spaces/hyphens; CJK text obeys kinsoku rules.
+            if (*scan) {
+                const char* peek = scan;
+                const auto next_cp = note4::ui::NextUtf8(peek);
+                if (CanBreakBetween(cp, next_cp)) break_after = scan;
+            }
         }
         const char* end = !overflow ? scan : break_after ? break_after : scan;
         size_t count = static_cast<size_t>(end - cursor);

@@ -2920,6 +2920,37 @@ void TestPortraitScreens() {
     portrait_ready();
 }
 
+void TestWrapTextKinsoku() {
+    Reset();
+    auto service = CreateService();
+    assert(service->SetOrientation(DisplayOrientation::Portrait) == ESP_OK);
+    UiEngine ui(service.get());
+    const char* items[] = {"Item"};
+    auto check_footer = [&](const char* footer, const char* line1, const char* line2) {
+        assert(ui.ShowMenu("Title", items, 1, 0, footer, true) == ESP_OK);
+        assert(ui.canvas().portrait() && ui.canvas().width() == 300 && ui.canvas().height() == 400);
+        Canvas expected;
+        expected.SetPortrait(true);
+        expected.Clear();
+        expected.Text(8, 363, line1);
+        expected.TextFitted(8, 379, line2, 284);
+        for (int y = 363; y < 395; ++y) {
+            for (int x = 0; x < 300; ++x) {
+                const size_t bit = static_cast<size_t>(y) * 300 + x;
+                const bool actual_bit = (ui.canvas().data()[bit / 8] & (0x80u >> (bit & 7))) != 0;
+                const bool expected_bit = (expected.data()[bit / 8] & (0x80u >> (bit & 7))) != 0;
+                assert(actual_bit == expected_bit);
+            }
+        }
+    };
+    // Closing punctuation '。' must not be stranded at the start of line 2.
+    check_footer("一二三四五六七八九十甲乙丙丁戊己庚。辛壬癸子",
+                 "一二三四五六七八九十甲乙丙丁戊己", "庚。辛壬癸子");
+    // Opening punctuation '（' must not be stranded at the end of line 1.
+    check_footer("一二三四五六七八九十甲乙丙丁戊己（庚辛壬癸）",
+                 "一二三四五六七八九十甲乙丙丁戊己", "（庚辛壬癸）");
+}
+
 int main() {
     const char* language = std::getenv("NOTE4_UI_LANGUAGE");
     note4::i18n::SetLanguage(language && std::strcmp(language, "zh") == 0 ?
@@ -2961,5 +2992,6 @@ int main() {
     TestStableFocus();
     TestPageShellScrollbars();
     TestPortraitScreens();
+    TestWrapTextKinsoku();
     Reset();
 }
