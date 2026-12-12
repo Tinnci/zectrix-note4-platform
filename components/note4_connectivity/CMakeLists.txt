@@ -1,7 +1,9 @@
 include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/note4_features.cmake")
 set(sources
         "note4_ble_link.cc"
+        "note4_ble_link_api.cc"
         "note4_connectivity_service.cc"
+        "note4_connectivity_service_api.cc"
         "note4_connectivity_settings.cc"
         "note4_edge_settings.cc"
         "note4_radio_arbiter.cc"
