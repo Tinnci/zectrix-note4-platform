@@ -21,7 +21,8 @@ for source in fixture product; do
     "${CC:-cc}" -DNOTE4_READER_FONT_PATH="\"$font\"" \
         -c "$reader_dir/note4_reader_font_data.S" -o "$work_dir/font.o"
     "${CXX:-c++}" "${flags[@]}" -I"$reader_dir/include" -I"$repo_dir/components/note4_text/include" \
-        "$reader_dir/note4_reader_font.cc" "$repo_dir/tools/reader_font_test.cc" \
+        "$reader_dir/note4_reader_font.cc" "$reader_dir/note4_font_pack.cc" \
+        "$repo_dir/tools/reader_font_test.cc" \
         "$work_dir/font.o" -o "$work_dir/font-test"
     "$work_dir/font-test" "${reference[@]}"
 done
