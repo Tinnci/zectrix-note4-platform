@@ -12,10 +12,10 @@ dependencies:
   idf:
     source:
       type: idf
-    version: 5.5.2
+    version: 6.1.1
 direct_dependencies:
 - espressif/esp_codec_dev
 - idf
-manifest_hash: a32c655d90b4a150f5039d7e7cada138200760b434af1a70a0ef6503c58a49b9
+manifest_hash: b1697bcaf094c006b17d7f9f48680826d2140eae37724d1a8a6f48462e07c5de
 target: esp32s3
-version: 2.0.0
+version: 3.0.0

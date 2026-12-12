@@ -196,8 +196,8 @@ for url in \
 done
 
 lock_file="$repo_dir/dependencies.lock"
-if grep -q "version: 5.5.2" "$lock_file" && grep -q "version: 1.5.11" "$lock_file" && grep -q "target: esp32s3" "$lock_file"; then
-    pass_check "dependencies_lock=5.5.2/1.5.11/esp32s3"
+if grep -q "version: 6.1.1" "$lock_file" && grep -q "version: 1.5.11" "$lock_file" && grep -q "target: esp32s3" "$lock_file"; then
+    pass_check "dependencies_lock=6.1.1/1.5.11/esp32s3"
 else
     fail_check "dependencies_lock does not match reference tuple"
 fi
