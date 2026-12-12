@@ -35,7 +35,22 @@ private:
 };
 
 enum class Format : uint8_t { Text, Epub };
-enum class FontSize : uint8_t { Small, Large };
+// Persisted wire values: Small=0, Large=1 are legacy v1 values; Medium=2 keeps
+// full backward compatibility with stored bookmarks.
+enum class FontSize : uint8_t { Small = 0, Large = 1, Medium = 2 };
+
+constexpr bool ValidFontSize(FontSize size) {
+    return size == FontSize::Small || size == FontSize::Medium || size == FontSize::Large;
+}
+
+constexpr FontSize NextFontSize(FontSize size) {
+    switch (size) {
+        case FontSize::Small: return FontSize::Medium;
+        case FontSize::Medium: return FontSize::Large;
+        case FontSize::Large: return FontSize::Small;
+    }
+    return FontSize::Small;
+}
 
 // EPUB offsets refer to uncompressed XHTML bytes in spine order. Text uses
 // chapter zero and UTF-8 byte offsets. They do not depend on pagination.
@@ -79,8 +94,19 @@ struct Page {
 };
 
 int FontHeight(FontSize size);
+int FontLeading(FontSize size);
 int GlyphWidth(uint32_t codepoint, FontSize size, TextStyle style = TextStyle::Regular);
 int GlyphHeight(uint32_t codepoint, FontSize size, TextStyle style = TextStyle::Regular);
+
+class FontPack;
+class GlyphLruCache;
+using FontPackView = FontPack;
+
+// Optional runtime .n4fp font pack and glyph cache provider. Defaults to nullptr
+// so existing Unifont rendering is preserved when no .n4fp pack is mounted.
+void SetFontPack(const FontPack* pack, GlyphLruCache* cache = nullptr);
+const FontPack* ActiveFontPack();
+GlyphLruCache* ActiveFontCache();
 // Immutable flash views stay valid across later glyph lookups. No cache or
 // decompression buffer is needed; each row combines two shared 8x8 tiles.
 struct BitmapGlyph {

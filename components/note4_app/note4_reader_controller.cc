@@ -223,8 +223,7 @@ bool ReaderController::OnEvent(const SceneEvent& event) {
     } else if (key == Navigation::Confirm) {
         switch (option()) {
             case 0:
-                Operation(engine_.SetFont(engine_.page().font == reader::FontSize::Small
-                    ? reader::FontSize::Large : reader::FontSize::Small));
+                Operation(engine_.SetFont(reader::NextFontSize(engine_.page().font)));
                 scenes_.Pop();
                 break;
             case 1:

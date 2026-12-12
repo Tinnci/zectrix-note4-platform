@@ -38,6 +38,8 @@ public:
     void SetSleepPortrait(bool portrait) { sleep_portrait_ = portrait; }
     void SetDigitStyle(note4::ui::DigitStyle style) { canvas_.SetDigitStyle(style); }
     note4::ui::DigitStyle digit_style() const { return canvas_.digit_style(); }
+    void SetReader2BppEnabled(bool enabled) { reader_2bpp_enabled_ = enabled; }
+    bool reader_2bpp_enabled() const { return reader_2bpp_enabled_; }
     void UpdateStatus(const note4::ui::StatusBarState& state);
     esp_err_t RefreshPending();
     esp_err_t ShowImage1Bpp(const uint8_t* pixels, size_t size);
@@ -83,6 +85,10 @@ public:
     esp_err_t ShowConnectivity(const char* state, const char* status,
                                const char* passkey, size_t selected, bool full_refresh);
     esp_err_t ShowReader(const note4::app::ReaderController& reader, bool full_refresh);
+    esp_err_t ShowReaderPage2Bpp(const note4::app::ReaderController& reader);
+    // Stamps a rectangular 1bpp canvas region onto an active 4bpp gray frame using
+    // strict binary black/white (0x0 / 0xF) to protect CJK text from halftone bleed.
+    void OverlayGrayCanvasRect(note4::display::Rect region);
     esp_err_t ShowBookTransfer(const note4::connectivity::BookTransferSnapshot& status,
                                bool choosing_mode, bool station_selected, bool full_refresh);
     esp_err_t ShowUsbManager(const note4::host::Snapshot& status, bool storage_ready, bool full_refresh);
@@ -115,6 +121,7 @@ private:
     void UseCanvasMode(bool portrait);
     void ConfigureViewports();
     void BeginContent(bool portrait_capable = false);
+    void ComposeViewportsForGray();
     void OverlayGrayStatus();
     void DrawFrame(const char* title, const char* footer, bool portrait_capable = false);
     // Portrait footers use two lines, so the footer rule sits higher (360 vs 369).
@@ -136,8 +143,10 @@ private:
     note4::ui::ViewPortScheduler viewports_;
     note4::ui::StatusBarState status_;
     std::unique_ptr<uint8_t[]> gray_frame_;
+    std::unique_ptr<uint8_t[]> gray2_frame_;
     int64_t last_update_us_ = 0;
     bool sleep_surface_ = false;
+    bool reader_2bpp_enabled_ = true;
 };
 
 

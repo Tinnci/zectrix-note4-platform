@@ -27,7 +27,7 @@ bool EncodeBookmark(const Bookmark& mark, uint8_t* output, std::size_t capacity,
     const auto end = std::find(mark.book_id.begin(), mark.book_id.end(), '\0');
     const auto length = static_cast<std::size_t>(end - mark.book_id.begin());
     if (!output || !size || !ValidId(mark.book_id.data(), length) || capacity < 15 + length ||
-        (mark.font != FontSize::Small && mark.font != FontSize::Large) || mark.progress_per_mille > 1000)
+        !ValidFontSize(mark.font) || mark.progress_per_mille > 1000)
         return false;
     output[0] = 1;
     output[1] = static_cast<uint8_t>(mark.font);
@@ -42,7 +42,8 @@ bool EncodeBookmark(const Bookmark& mark, uint8_t* output, std::size_t capacity,
 }
 
 bool DecodeBookmark(const uint8_t* input, std::size_t size, Bookmark* output) {
-    if (!input || !output || size < 16 || input[0] != 1 || input[1] > 1 ||
+    if (!input || !output || size < 16 || input[0] != 1 ||
+        !ValidFontSize(static_cast<FontSize>(input[1])) ||
         size != 15U + input[14] || !ValidId(reinterpret_cast<const char*>(input + 15), input[14]) ||
         Get16(input + 12) > 1000) return false;
     Bookmark mark;

@@ -71,6 +71,7 @@ uv run --no-project "$root_dir/tools/generate-reader-fixtures.py" "$work_dir/fix
   "$root_dir/components/note4_app/note4_utilities.cc" \
   "$reader_dir/note4_reader.cc" "$reader_dir/note4_reader_zip.cc" \
   "$reader_dir/note4_reader_text.cc" "$reader_dir/note4_reader_font.cc" \
+  "$reader_dir/note4_font_pack.cc" \
   "$reader_dir/note4_reader_bookmarks.cc" \
   "$root_dir/tools/display_service_test.cc" "$work_dir/inflate.o" "$work_dir/font.o" -o "$test_binary"
 NOTE4_READER_FIXTURES="$work_dir/fixtures" NOTE4_UI_LANGUAGE=en "$test_binary"

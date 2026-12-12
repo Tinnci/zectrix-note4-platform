@@ -286,7 +286,7 @@ struct Engine::Impl {
             x += GlyphWidth(cp, work.font, line[i].style);
         }
         // Use the spare body height for a wider CJK gap while retaining seven large-font rows.
-        if (printed) y += FontHeight(work.font) + (work.font == FontSize::Large ? 8 : 4);
+        if (printed) y += FontHeight(work.font) + FontLeading(work.font);
         std::move(line.begin() + count, line.begin() + line_size, line.begin());
         line_size -= count;
         paragraph_cjk_indent = false;
@@ -423,7 +423,7 @@ void Engine::Close() {
 
 Result Engine::Seek(Position position, FontSize font) {
     if (!impl_) return Result::NoMemory;
-    if (!ValidPosition(position) || (font != FontSize::Small && font != FontSize::Large)) return Result::Invalid;
+    if (!ValidPosition(position) || !ValidFontSize(font)) return Result::Invalid;
     impl_->history_size = 0;
     return impl_->Start(position, font, Impl::Job::Seek);
 }

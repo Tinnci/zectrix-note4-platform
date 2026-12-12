@@ -1,4 +1,5 @@
 #include "note4_reader.h"
+#include "note4_font_pack.h"
 #include "note4_typography.h"
 
 extern "C" const uint8_t note4_reader_font_data[];
@@ -32,7 +33,23 @@ std::size_t GlyphIndex(uint32_t codepoint) {
 uint8_t Width(std::size_t index) {
     return note4_reader_font_data[index / 8] & (1 << (index % 8)) ? 16 : 8;
 }
+
+const FontPack* g_active_font_pack = nullptr;
+GlyphLruCache* g_active_font_cache = nullptr;
 }  // namespace
+
+void SetFontPack(const FontPack* pack, GlyphLruCache* cache) {
+    if (pack && pack->valid()) {
+        g_active_font_pack = pack;
+        g_active_font_cache = cache;
+    } else {
+        g_active_font_pack = nullptr;
+        g_active_font_cache = nullptr;
+    }
+}
+
+const FontPack* ActiveFontPack() { return g_active_font_pack; }
+GlyphLruCache* ActiveFontCache() { return g_active_font_cache; }
 
 BitmapGlyph GlyphBitmap(uint32_t codepoint) {
     const auto index = GlyphIndex(codepoint);
@@ -46,9 +63,35 @@ BitmapGlyph GlyphBitmap(uint32_t codepoint) {
     return glyph;
 }
 
-int FontHeight(FontSize size) { return size == FontSize::Large ? 24 : 16; }
+int FontHeight(FontSize size) {
+    switch (size) {
+        case FontSize::Small: return 16;
+        case FontSize::Medium: return 20;
+        case FontSize::Large: return 24;
+    }
+    return 16;
+}
+int FontLeading(FontSize size) {
+    switch (size) {
+        case FontSize::Small: return 4;
+        case FontSize::Medium: return 6;
+        case FontSize::Large: return 8;
+    }
+    return 4;
+}
 int GlyphWidth(uint32_t codepoint, FontSize size, TextStyle style) {
-    return text::MeasureGlyph(codepoint, Width(GlyphIndex(codepoint)), FontHeight(size), style).advance;
+    const int height = FontHeight(size);
+    const auto base = text::MeasureGlyph(codepoint, Width(GlyphIndex(codepoint)), height, style);
+    if (g_active_font_pack) {
+        const auto px = static_cast<uint8_t>(height);
+        FontFaceView face = g_active_font_pack->FindFace(px, 2);
+        if (!face.valid()) face = g_active_font_pack->FindFace(px, 1);
+        GlyphMetric metric{};
+        if (face.valid() && face.LookupMetric(codepoint, &metric) && metric.advance > 0) {
+            return static_cast<int>(metric.advance) + base.weight + base.slant;
+        }
+    }
+    return base.advance;
 }
 int GlyphHeight(uint32_t codepoint, FontSize size, TextStyle style) {
     return text::MeasureGlyph(codepoint, Width(GlyphIndex(codepoint)), FontHeight(size), style).height;

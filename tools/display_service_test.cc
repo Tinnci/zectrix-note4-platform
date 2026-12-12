@@ -7,6 +7,7 @@
 #include "note4_sleep_cover.h"
 #include "note4_utilities.h"
 #include "note4_reader_controller.h"
+#include "note4_font_pack.h"
 #include "note4_launcher_controller.h"
 #include "note4_reading_overview.h"
 #include "note4_foreground_dispatch.h"
@@ -2057,7 +2058,13 @@ void TestReaderComposition() {
     assert(ui.ShowReader(reader, true) == ESP_OK);
     SavePreview(ui.canvas(), "reader-options");
     assert(reader.Handle({Button::Ok, InputAction::Click}) == ReaderDecision::RenderQuality);
-    assert(reader.engine().page().font == FontSize::Large && reader.engine().page().count < small);
+    assert(reader.engine().page().font == FontSize::Medium && reader.engine().page().count < small);
+    assert(ui.ShowReader(reader, true) == ESP_OK);
+    reader.Presented(true);
+    const auto medium = reader.engine().page().count;
+    assert(reader.Handle({Button::Ok, InputAction::Click}) == ReaderDecision::RenderQuality);
+    assert(reader.Handle({Button::Ok, InputAction::Click}) == ReaderDecision::RenderQuality);
+    assert(reader.engine().page().font == FontSize::Large && reader.engine().page().count < medium);
     assert(ui.ShowReader(reader, true) == ESP_OK);
     reader.Presented(true);
     SavePreview(ui.canvas(), "reader-large");
@@ -2951,6 +2958,192 @@ void TestWrapTextKinsoku() {
                  "一二三四五六七八九十甲乙丙丁戊己", "（庚辛壬癸）");
 }
 
+std::vector<uint8_t> BuildTestN4fpPack() {
+    auto push16 = [](std::vector<uint8_t>& out, uint16_t v) {
+        out.push_back(static_cast<uint8_t>(v & 0xFF));
+        out.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
+    };
+    auto push32 = [&](std::vector<uint8_t>& out, uint32_t v) {
+        push16(out, static_cast<uint16_t>(v & 0xFFFF));
+        push16(out, static_cast<uint16_t>((v >> 16) & 0xFFFF));
+    };
+    // 20px 2bpp Raw face with 'A' (0x41) and '中' (0x4E2D).
+    // 'A' bitmap: 8x8 2bpp (stride 2, 16 bytes), row pattern 0b11_10_01_00 (0xE4) repeated.
+    //   Threshold >= 2 sets cols 0,1,4,5 (black); clears cols 2,3,6,7 (white).
+    const uint32_t header_size = 32;
+    const uint32_t face_size = 40;
+    const uint32_t ranges_off = header_size + face_size;
+    const uint32_t metrics_off = ranges_off + 2 * 12;
+    const uint32_t bitmap_off = metrics_off + 2 * 12;
+
+    std::vector<uint8_t> bmp_a(16, 0xE4);
+    std::vector<uint8_t> bmp_zh(64, 0xE4);  // 16x16 2bpp (stride 4)
+    const uint32_t bitmap_size = static_cast<uint32_t>(bmp_a.size() + bmp_zh.size());
+    const uint32_t total_size = bitmap_off + bitmap_size;
+
+    std::vector<uint8_t> buf;
+    buf.reserve(total_size);
+    buf.insert(buf.end(), {'N', '4', 'F', 'P'});
+    push16(buf, note4::reader::kFontPackVersion);
+    push16(buf, 0);
+    push32(buf, total_size);
+    push32(buf, 1);
+    push32(buf, 0);
+    buf.resize(header_size, 0);
+
+    buf.push_back(20);  // pixel_size
+    buf.push_back(2);   // bpp
+    buf.push_back(0);   // Raw
+    buf.push_back(0);
+    buf.push_back(19);
+    buf.push_back(5);
+    buf.push_back(24);
+    buf.push_back(0);
+    push32(buf, 2);
+    push32(buf, 2);
+    push32(buf, ranges_off);
+    push32(buf, metrics_off);
+    push32(buf, bitmap_off);
+    push32(buf, bitmap_size);
+    push32(buf, 0);
+    push32(buf, 0);
+
+    push32(buf, 0x41); push32(buf, 1); push32(buf, 0);
+    push32(buf, 0x4E2D); push32(buf, 1); push32(buf, 1);
+
+    push32(buf, 0); push16(buf, static_cast<uint16_t>(bmp_a.size()));
+    buf.push_back(8); buf.push_back(8); buf.push_back(0); buf.push_back(0); buf.push_back(10); buf.push_back(0);
+    push32(buf, static_cast<uint32_t>(bmp_a.size())); push16(buf, static_cast<uint16_t>(bmp_zh.size()));
+    buf.push_back(16); buf.push_back(16); buf.push_back(0); buf.push_back(0); buf.push_back(20); buf.push_back(0);
+
+    buf.insert(buf.end(), bmp_a.begin(), bmp_a.end());
+    buf.insert(buf.end(), bmp_zh.begin(), bmp_zh.end());
+    return buf;
+}
+
+void TestReaderFontPackAnd2Bpp() {
+    Reset();
+    DisplayService* raw = nullptr;
+    assert(DisplayService::Create(&raw) == ESP_OK);
+    std::unique_ptr<DisplayService> service(raw);
+    assert(service->SetOrientation(DisplayOrientation::Standard) == ESP_OK);
+
+    class MemBookLibrary final : public note4::reader::Library {
+    public:
+        explicit MemBookLibrary(const std::string& content) : data_(content.begin(), content.end()),
+            source_(data_.data(), static_cast<uint32_t>(data_.size())) {}
+        note4::reader::Result Refresh() override { return note4::reader::Result::Ok; }
+        std::size_t count() const override { return 1; }
+        note4::reader::BookInfo Get(std::size_t) const override {
+            note4::reader::BookInfo e{};
+            std::strcpy(e.id.data(), "pack.txt");
+            e.format = note4::reader::Format::Text;
+            e.bytes = static_cast<uint32_t>(data_.size());
+            return e;
+        }
+        bool truncated() const override { return false; }
+        note4::reader::Result Open(std::size_t, note4::reader::Source** out) override {
+            *out = &source_;
+            return note4::reader::Result::Ok;
+        }
+        void Close() override {}
+    private:
+        std::vector<uint8_t> data_;
+        note4::reader::MemorySource source_;
+    };
+    class EmptyBookmarkStore final : public note4::reader::BookmarkStore {
+    public:
+        note4::reader::Result Load(uint8_t*, std::size_t, std::size_t*) override { return note4::reader::Result::End; }
+        note4::reader::Result Save(const uint8_t*, std::size_t) override { return note4::reader::Result::Ok; }
+        note4::reader::Result Publish(uint32_t, const uint8_t*, std::size_t) override { return note4::reader::Result::Ok; }
+        note4::reader::Result Receive(uint32_t*, uint8_t*, std::size_t, std::size_t*) override { return note4::reader::Result::End; }
+    };
+
+    const auto pack_bytes = BuildTestN4fpPack();
+    note4::reader::FontPack pack;
+    assert(pack.Open(pack_bytes.data(), pack_bytes.size(), false));
+    note4::reader::GlyphLruCache cache(32 * 1024);
+    assert(cache.valid());
+    note4::reader::SetFontPack(&pack, &cache);
+
+    MemBookLibrary library("A中文A中文");
+    EmptyBookmarkStore store;
+    note4::reader::Bookmarks bookmarks(store);
+    note4::app::ReaderController reader(library, bookmarks);
+    UiEngine ui(service.get());
+    assert(reader.Start() == note4::sdk::Status::Ok);
+    assert(reader.Handle({note4::sdk::Button::Ok, note4::sdk::InputAction::Click}) ==
+           note4::app::ReaderDecision::RenderQuality);
+    // Switch from Small (16px) to Medium (20px) so the 20px 2bpp pack face matches.
+    assert(reader.Handle({note4::sdk::Button::Ok, note4::sdk::InputAction::Click}) ==
+           note4::app::ReaderDecision::RenderQuality);
+    assert(reader.Handle({note4::sdk::Button::Ok, note4::sdk::InputAction::Click}) ==
+           note4::app::ReaderDecision::RenderQuality);
+    assert(reader.engine().page().font == note4::reader::FontSize::Medium);
+
+    // 1) Fast 1bpp page turn thresholds 2bpp .n4fp glyphs onto 1bpp canvas.
+    ClearTraffic();
+    assert(ui.ShowReader(reader, false) == ESP_OK);
+    assert(Inspect(*service).bits_per_pixel == 1);
+    const auto& g0 = reader.engine().page().glyphs[0];
+    assert(g0.codepoint == 'A');
+    // Pattern 0xE4 -> cols 0,1 black (false), cols 2,3 white (true).
+    assert(!Bit(ui.canvas().data(), 50, 8 + g0.x + 0, 48 + g0.y + 0));
+    assert(!Bit(ui.canvas().data(), 50, 8 + g0.x + 1, 48 + g0.y + 0));
+    assert(Bit(ui.canvas().data(), 50, 8 + g0.x + 2, 48 + g0.y + 0));
+    assert(Bit(ui.canvas().data(), 50, 8 + g0.x + 3, 48 + g0.y + 0));
+
+    // 2) Full/quality refresh routes automatically to DisplayService::Present2Bpp().
+    ClearTraffic();
+    assert(ui.ShowReader(reader, true) == ESP_OK);
+    assert(Inspect(*service).bits_per_pixel == 2);
+
+    // 3) Explicit ShowReaderPage2Bpp() also works in portrait orientation.
+    assert(service->SetOrientation(DisplayOrientation::Portrait) == ESP_OK);
+    reader.SetPortrait(true);
+    ClearTraffic();
+    assert(ui.ShowReaderPage2Bpp(reader) == ESP_OK);
+    assert(Inspect(*service).bits_per_pixel == 2);
+
+    // 4) Disabling 2bpp keeps ShowReader(..., true) in 1bpp mode.
+    assert(service->SetOrientation(DisplayOrientation::Standard) == ESP_OK);
+    reader.SetPortrait(false);
+    ui.SetReader2BppEnabled(false);
+    assert(!ui.reader_2bpp_enabled());
+    ClearTraffic();
+    assert(ui.ShowReader(reader, true) == ESP_OK);
+    assert(Inspect(*service).bits_per_pixel == 1);
+
+    note4::reader::SetFontPack(nullptr);
+    ui.SetReader2BppEnabled(true);
+}
+
+void TestOverlayGrayTextProtection() {
+    Reset();
+    DisplayService* raw = nullptr;
+    assert(DisplayService::Create(&raw) == ESP_OK);
+    std::unique_ptr<DisplayService> service(raw);
+    assert(service->SetOrientation(DisplayOrientation::Standard) == ESP_OK);
+    UiEngine ui(service.get());
+
+    // Fill 4bpp image with intermediate halftone gray (nibbles 0x5 and 0xA).
+    std::array<uint8_t, DisplayService::kFrameBytes4Bpp> gray{};
+    gray.fill(0x5A);
+    assert(ui.ShowImage4Bpp(gray.data(), gray.size()) == ESP_OK);
+    assert(Inspect(*service).bits_per_pixel == 4);
+
+    // Draw crisp text into an odd-aligned box on canvas_ and stamp onto 4bpp gray frame.
+    const Rect box{33, 100, 121, 24};
+    ui.canvas().ResetClip();
+    ui.canvas().FillRect(box.x, box.y, box.width, box.height, false);
+    ui.canvas().Text(box.x + 4, box.y + 4, "CJK OK");
+    ui.OverlayGrayCanvasRect(box);
+    ClearTraffic();
+    assert(ui.RefreshFull() == ESP_OK);
+    assert(Inspect(*service).bits_per_pixel == 4);
+    assert(HasCommand(0x10));
+}
+
 int main() {
     const char* language = std::getenv("NOTE4_UI_LANGUAGE");
     note4::i18n::SetLanguage(language && std::strcmp(language, "zh") == 0 ?
@@ -2993,5 +3186,7 @@ int main() {
     TestPageShellScrollbars();
     TestPortraitScreens();
     TestWrapTextKinsoku();
+    TestReaderFontPackAnd2Bpp();
+    TestOverlayGrayTextProtection();
     Reset();
 }
