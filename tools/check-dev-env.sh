@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-expected_version="${NOTE4_IDF_VERSION:-5.5.2}"
+expected_version="${NOTE4_IDF_VERSION:-6.1.1}"
 expected_idf="${NOTE4_IDF_PATH:-$HOME/esp/esp-idf-v$expected_version}"
 expected_idf_tag="v$expected_version"
 expected_idf_commit="30aaf64524299d3bde422ca9a2848090d1bc5d0f"
@@ -34,7 +34,7 @@ required_submodules=(
 
 case "$expected_version" in
     5.5.2) ;;
-    6.0.3)
+    6.0.3|6.1.1)
         expected_idf_commit="$(git -C "$expected_idf" rev-parse --verify "$expected_idf_tag^{commit}" 2>/dev/null || true)"
         required_submodules=()
         for submodule_path in components/esp_wifi/lib components/esp_phy/lib \

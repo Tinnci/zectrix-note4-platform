@@ -6,7 +6,7 @@ if { [ -n "${BASH_VERSION:-}" ] && [ "${BASH_SOURCE[0]:-}" = "$0" ]; } ||
     exit 2
 fi
 
-note4_idf_root="${NOTE4_IDF_PATH:-$HOME/esp/esp-idf-v${NOTE4_IDF_VERSION:-5.5.2}}"
+note4_idf_root="${NOTE4_IDF_PATH:-$HOME/esp/esp-idf-v${NOTE4_IDF_VERSION:-6.1.1}}"
 note4_cmake_bin="${NOTE4_CMAKE_BIN_DIR:-$HOME/.local/venvs/note4-cmake-3.30.5/bin}"
 # Existing installations are external to the repository; do not rename a user's venv.
 if [ -z "${NOTE4_CMAKE_BIN_DIR:-}" ] && [ ! -x "$note4_cmake_bin/cmake" ]; then
