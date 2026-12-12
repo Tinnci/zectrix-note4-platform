@@ -56,11 +56,6 @@ esp_err_t I2cDevice::ResetBus(const char* reason) {
     return ret;
 }
 
-void I2cDevice::WriteReg(uint8_t reg, uint8_t value) {
-    esp_err_t ret = WriteRegChecked(reg, value);
-    ESP_ERROR_CHECK(ret);
-}
-
 esp_err_t I2cDevice::WriteRegChecked(uint8_t reg, uint8_t value) {
     return WriteRegsChecked(reg, &value, 1);
 }
@@ -97,18 +92,6 @@ esp_err_t I2cDevice::WriteRegsChecked(uint8_t reg, const uint8_t* values,
         }
     }
     return ret;
-}
-
-uint8_t I2cDevice::ReadReg(uint8_t reg) {
-    uint8_t buffer[1] = {0};
-    esp_err_t ret = ReadRegChecked(reg, buffer);
-    ESP_ERROR_CHECK(ret);
-    return buffer[0];
-}
-
-void I2cDevice::ReadRegs(uint8_t reg, uint8_t* buffer, size_t length) {
-    esp_err_t ret = ReadRegsChecked(reg, buffer, length);
-    ESP_ERROR_CHECK(ret);
 }
 
 esp_err_t I2cDevice::ReadRegChecked(uint8_t reg, uint8_t* value) {

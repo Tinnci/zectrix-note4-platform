@@ -68,7 +68,7 @@ jobs:
             echo "host=$(has_match '^(main/|components/|tools/|apps/|examples/|protocol/|CMakeLists\.txt|\.github/workflows/ci\.yml)')"
             echo "android=$(has_match '^(android-companion/|tools/test-android-companion\.sh|\.github/workflows/ci\.yml)')"
             echo "runtime=$(has_match '^(tools/runtime-qualification/|components/|main/|\.github/workflows/ci\.yml)')"
-            echo "firmware=$(has_match '^(main/|components/|cmake/|CMakeLists\.txt|dependencies\.lock|partitions\.csv|sdkconfig\.defaults|version\.txt|tools/(build-firmware\.sh|capture-build-provenance\.sh|profiles/)|\.github/workflows/ci\.yml)')"
+            echo "firmware=$(has_match '^(main/|components/|cmake/|CMakeLists\.txt|dependencies\.lock|partitions\.csv|sdkconfig\.defaults|version\.txt|tools/(build-firmware\.sh|capture-build-provenance\.sh|firmware_budget\.py|profiles/)|\.github/workflows/ci\.yml)')"
           } >> "$GITHUB_OUTPUT"
 
   host-tests:
@@ -88,11 +88,27 @@ jobs:
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends ripgrep shellcheck
 
+      - name: Cache uv
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/uv
+          key: ${{ runner.os }}-uv-${{ hashFiles('tools/*.py', 'tools/**/*.py') }}
+          restore-keys: |
+            ${{ runner.os }}-uv-
+
       - name: Install uv for host integration tests
         run: |
           curl --fail --silent --show-error --location https://astral.sh/uv/install.sh |
             env UV_UNMANAGED_INSTALL="$RUNNER_TEMP/uv" sh
           printf '%s\n' "$RUNNER_TEMP/uv" >> "$GITHUB_PATH"
+
+      - name: Cache bun
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-bun-${{ hashFiles('tools/ha-bridge/bun.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-bun-
 
       - name: Install Bun for HTTP integration tests
         run: |
@@ -141,6 +157,15 @@ jobs:
       - name: Set up Gradle cache
         uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
 
+      - name: Cache Android SDK packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ env.ANDROID_HOME }}/platforms/android-37.0
+            ${{ env.ANDROID_HOME }}/build-tools/37.0.0
+            ${{ env.ANDROID_HOME }}/platform-tools
+          key: ${{ runner.os }}-android-sdk-37.0-37.0.0
+
       - name: Install qualified Android SDK packages
         run: >-
           "${ANDROID_HOME:?}/cmdline-tools/latest/bin/sdkmanager"
@@ -180,6 +205,14 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Cache uv
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/uv
+          key: ${{ runner.os }}-uv-runtime-${{ hashFiles('tools/runtime-qualification/run.py') }}
+          restore-keys: |
+            ${{ runner.os }}-uv-runtime-
+            ${{ runner.os }}-uv-
       - name: Install uv
         run: |
           curl --fail --silent --show-error --location https://astral.sh/uv/install.sh |

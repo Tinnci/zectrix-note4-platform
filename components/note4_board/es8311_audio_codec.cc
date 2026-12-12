@@ -18,8 +18,13 @@ Es8311AudioCodec::Es8311AudioCodec(void* i2c_master_handle, i2c_port_t i2c_port,
     pa_inverted_ = pa_inverted;
     input_gain_ = 30;
 
-    assert(input_sample_rate_ == output_sample_rate_);
-    CreateDuplexChannels(mclk, bclk, ws, dout, din);
+    if (input_sample_rate_ != output_sample_rate_) {
+        NOTE4_LOGE(TAG, "sample_rate_mismatch", "in=%d out=%d", input_sample_rate_, output_sample_rate_);
+        return;
+    }
+    if (!CreateDuplexChannels(mclk, bclk, ws, dout, din)) {
+        return;
+    }
 
     // Initialize the data, control and GPIO interfaces.
     audio_codec_i2s_cfg_t i2s_cfg = {};
@@ -27,7 +32,10 @@ Es8311AudioCodec::Es8311AudioCodec(void* i2c_master_handle, i2c_port_t i2c_port,
     i2s_cfg.rx_handle = rx_handle_;
     i2s_cfg.tx_handle = tx_handle_;
     data_if_ = audio_codec_new_i2s_data(&i2s_cfg);
-    assert(data_if_ != NULL);
+    if (data_if_ == nullptr) {
+        NOTE4_LOGE(TAG, "i2s_data_init_failed", "");
+        return;
+    }
 
     // Output
     audio_codec_i2c_cfg_t i2c_cfg = {
@@ -36,12 +44,22 @@ Es8311AudioCodec::Es8311AudioCodec(void* i2c_master_handle, i2c_port_t i2c_port,
         .bus_handle = i2c_master_handle,
     };
     ScopedI2cBusLock bus_lock("Es8311AudioCodec::Es8311AudioCodec");
-    ESP_ERROR_CHECK(bus_lock.status());
+    if (!bus_lock.locked()) {
+        NOTE4_LOGE(TAG, "i2c_lock_failed", "error=%s",
+                   note4::log::Token(esp_err_to_name(bus_lock.status())).c_str());
+        return;
+    }
     ctrl_if_ = audio_codec_new_i2c_ctrl(&i2c_cfg);
-    assert(ctrl_if_ != NULL);
+    if (ctrl_if_ == nullptr) {
+        NOTE4_LOGE(TAG, "i2c_ctrl_init_failed", "");
+        return;
+    }
 
     gpio_if_ = audio_codec_new_gpio();
-    assert(gpio_if_ != NULL);
+    if (gpio_if_ == nullptr) {
+        NOTE4_LOGE(TAG, "gpio_init_failed", "");
+        return;
+    }
 
     es8311_codec_cfg_t es8311_cfg = {};
     es8311_cfg.ctrl_if = ctrl_if_;
@@ -63,7 +81,15 @@ Es8311AudioCodec::Es8311AudioCodec(void* i2c_master_handle, i2c_port_t i2c_port,
 
 Es8311AudioCodec::~Es8311AudioCodec() {
     ScopedI2cBusLock bus_lock("Es8311AudioCodec::~Es8311AudioCodec");
-    esp_codec_dev_delete(dev_);
+    if (dev_ != nullptr) {
+        esp_err_t err = esp_codec_dev_close(dev_);
+        if (err != ESP_OK) {
+            NOTE4_LOGW(TAG, "codec_close_failed", "error=%s",
+                       note4::log::Token(esp_err_to_name(err)).c_str());
+        }
+        esp_codec_dev_delete(dev_);
+        dev_ = nullptr;
+    }
     if (pa_pin_ != GPIO_NUM_NC) {
         gpio_hold_dis(pa_pin_);
         gpio_set_level(pa_pin_, pa_inverted_ ? 1 : 0);
@@ -76,9 +102,14 @@ Es8311AudioCodec::~Es8311AudioCodec() {
     audio_codec_delete_data_if(data_if_);
 }
 
-void Es8311AudioCodec::UpdateDeviceState() {
+bool Es8311AudioCodec::UpdateDeviceState() {
     ScopedI2cBusLock bus_lock("Es8311AudioCodec::UpdateDeviceState");
-    ESP_ERROR_CHECK(bus_lock.status());
+    if (!bus_lock.locked()) {
+        NOTE4_LOGW(TAG, "i2c_lock_failed", "error=%s",
+                   note4::log::Token(esp_err_to_name(bus_lock.status())).c_str());
+        return false;
+    }
+    bool ok = true;
     if ((input_enabled_ || output_enabled_) && dev_ == nullptr) {
         esp_codec_dev_cfg_t dev_cfg = {
             .dev_type = ESP_CODEC_DEV_TYPE_IN_OUT,
@@ -86,7 +117,10 @@ void Es8311AudioCodec::UpdateDeviceState() {
             .data_if = data_if_,
         };
         dev_ = esp_codec_dev_new(&dev_cfg);
-        assert(dev_ != NULL);
+        if (dev_ == nullptr) {
+            NOTE4_LOGE(TAG, "codec_dev_new_failed", "");
+            return false;
+        }
 
         esp_codec_dev_sample_info_t fs = {
             .bits_per_sample = 16,
@@ -95,9 +129,26 @@ void Es8311AudioCodec::UpdateDeviceState() {
             .sample_rate = (uint32_t)input_sample_rate_,
             .mclk_multiple = 0,
         };
-        ESP_ERROR_CHECK(esp_codec_dev_open(dev_, &fs));
-        ESP_ERROR_CHECK(esp_codec_dev_set_in_gain(dev_, input_gain_));
-        ESP_ERROR_CHECK(esp_codec_dev_set_out_vol(dev_, output_volume_));
+        esp_err_t err = esp_codec_dev_open(dev_, &fs);
+        if (err != ESP_OK) {
+            NOTE4_LOGW(TAG, "codec_open_failed", "error=%s",
+                       note4::log::Token(esp_err_to_name(err)).c_str());
+            esp_codec_dev_delete(dev_);
+            dev_ = nullptr;
+            return false;
+        }
+        err = esp_codec_dev_set_in_gain(dev_, input_gain_);
+        if (err != ESP_OK) {
+            NOTE4_LOGW(TAG, "gain_set_failed", "error=%s",
+                       note4::log::Token(esp_err_to_name(err)).c_str());
+            ok = false;
+        }
+        err = esp_codec_dev_set_out_vol(dev_, output_volume_);
+        if (err != ESP_OK) {
+            NOTE4_LOGW(TAG, "volume_set_failed", "volume=%d error=%s", output_volume_,
+                       note4::log::Token(esp_err_to_name(err)).c_str());
+            ok = false;
+        }
     } else if (!input_enabled_ && !output_enabled_ && dev_ != nullptr) {
         esp_err_t err = esp_codec_dev_close(dev_);
         if (err != ESP_OK) {
@@ -113,10 +164,14 @@ void Es8311AudioCodec::UpdateDeviceState() {
         gpio_set_level(pa_pin_, pa_inverted_ ? !level : level);
         gpio_hold_en(pa_pin_);
     }
+    return ok;
 }
 
-void Es8311AudioCodec::CreateDuplexChannels(gpio_num_t mclk, gpio_num_t bclk, gpio_num_t ws, gpio_num_t dout, gpio_num_t din) {
-    assert(input_sample_rate_ == output_sample_rate_);
+bool Es8311AudioCodec::CreateDuplexChannels(gpio_num_t mclk, gpio_num_t bclk, gpio_num_t ws, gpio_num_t dout, gpio_num_t din) {
+    if (input_sample_rate_ != output_sample_rate_) {
+        NOTE4_LOGE(TAG, "sample_rate_mismatch", "in=%d out=%d", input_sample_rate_, output_sample_rate_);
+        return false;
+    }
 
     i2s_chan_config_t chan_cfg = {};
     chan_cfg.id = I2S_NUM_0;
@@ -126,7 +181,12 @@ void Es8311AudioCodec::CreateDuplexChannels(gpio_num_t mclk, gpio_num_t bclk, gp
     chan_cfg.auto_clear_after_cb = true;
     chan_cfg.auto_clear_before_cb = false;
     chan_cfg.intr_priority = 0;
-    ESP_ERROR_CHECK(i2s_new_channel(&chan_cfg, &tx_handle_, &rx_handle_));
+    esp_err_t err = i2s_new_channel(&chan_cfg, &tx_handle_, &rx_handle_);
+    if (err != ESP_OK) {
+        NOTE4_LOGE(TAG, "i2s_new_channel_failed", "error=%s",
+                   note4::log::Token(esp_err_to_name(err)).c_str());
+        return false;
+    }
 
     i2s_std_config_t std_cfg = {};
     std_cfg.clk_cfg.sample_rate_hz =
@@ -146,9 +206,28 @@ void Es8311AudioCodec::CreateDuplexChannels(gpio_num_t mclk, gpio_num_t bclk, gp
     std_cfg.gpio_cfg.dout = dout;
     std_cfg.gpio_cfg.din = din;
 
-    ESP_ERROR_CHECK(i2s_channel_init_std_mode(tx_handle_, &std_cfg));
-    ESP_ERROR_CHECK(i2s_channel_init_std_mode(rx_handle_, &std_cfg));
+    err = i2s_channel_init_std_mode(tx_handle_, &std_cfg);
+    if (err != ESP_OK) {
+        NOTE4_LOGE(TAG, "i2s_tx_init_failed", "error=%s",
+                   note4::log::Token(esp_err_to_name(err)).c_str());
+        i2s_del_channel(tx_handle_);
+        i2s_del_channel(rx_handle_);
+        tx_handle_ = nullptr;
+        rx_handle_ = nullptr;
+        return false;
+    }
+    err = i2s_channel_init_std_mode(rx_handle_, &std_cfg);
+    if (err != ESP_OK) {
+        NOTE4_LOGE(TAG, "i2s_rx_init_failed", "error=%s",
+                   note4::log::Token(esp_err_to_name(err)).c_str());
+        i2s_del_channel(tx_handle_);
+        i2s_del_channel(rx_handle_);
+        tx_handle_ = nullptr;
+        rx_handle_ = nullptr;
+        return false;
+    }
     NOTE4_LOGI(TAG, "duplex_ready", "");
+    return true;
 }
 
 void Es8311AudioCodec::SetOutputVolume(int volume) {
@@ -161,7 +240,11 @@ void Es8311AudioCodec::SetOutputVolume(int volume) {
     AudioCodec::SetOutputVolume(volume);
     if (dev_ != nullptr && output_enabled_) {
         ScopedI2cBusLock bus_lock("Es8311AudioCodec::SetOutputVolume");
-        ESP_ERROR_CHECK(bus_lock.status());
+        if (!bus_lock.locked()) {
+            NOTE4_LOGW(TAG, "i2c_lock_failed", "error=%s",
+                       note4::log::Token(esp_err_to_name(bus_lock.status())).c_str());
+            return;
+        }
         esp_err_t err = esp_codec_dev_set_out_vol(dev_, volume);
         if (err != ESP_OK) {
             NOTE4_LOGW(TAG, "volume_set_failed", "volume=%d error=%s", volume,

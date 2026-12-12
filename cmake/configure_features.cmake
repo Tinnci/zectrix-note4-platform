@@ -37,7 +37,7 @@ if(NOT note4_config_result EQUAL 0)
     message(FATAL_ERROR "Could not resolve Note4 module Kconfig options")
 endif()
 idf_build_set_property(NOTE4_FEATURES_FILE "${note4_features_file}")
-file(GLOB note4_module_kconfigs "${CMAKE_SOURCE_DIR}/components/note4_*/Kconfig.projbuild")
+file(GLOB note4_module_kconfigs "${CMAKE_SOURCE_DIR}/components/*/Kconfig.projbuild")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     ${note4_config_inputs} ${note4_module_kconfigs}
     "${CMAKE_SOURCE_DIR}/main/Kconfig.projbuild"

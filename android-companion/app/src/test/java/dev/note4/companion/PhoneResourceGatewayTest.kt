@@ -1,11 +1,13 @@
 package dev.note4.companion
 
+import org.json.JSONObject
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayInputStream
+import java.io.File
 import java.util.ArrayDeque
 import java.util.concurrent.Executor
 
@@ -22,27 +24,26 @@ class PhoneResourceGatewayTest {
     private val directExecutor = Executor { it.run() }
 
     @Test fun requestCodecMatchesFirmwareVector() {
+        val vector = goldenVector("public_test_document_v1_resource_request")
+        val header = vector.getJSONObject("header")
         val payload = ResourceGatewayProtocol.encodeRequest(defaultRequest())
-        assertEquals(
-            "018002000100028002000008038004001027000004000400000000000580010001",
-            CompanionProtocol.hex(payload),
-        )
+        assertEquals(vector.getString("payload_hex"), CompanionProtocol.hex(payload))
         assertEquals(defaultRequest(), ResourceGatewayProtocol.decodeRequest(payload))
         val frame = CompanionProtocol.encode(
             CompanionProtocol.Header(
-                messageClass = CompanionProtocol.MessageClass.COMMAND,
-                flags = CompanionProtocol.FLAG_ACK_REQUESTED or
-                    CompanionProtocol.FLAG_RETRIABLE,
-                messageType = ResourceGatewayProtocol.MESSAGE_TYPE,
-                requestId = 0x11223344,
-                sequence = 1,
+                messageClass = CompanionProtocol.MessageClass.fromWire(header.getInt("message_class"))!!,
+                flags = header.getInt("flags"),
+                messageType = header.getInt("message_type"),
+                requestId = header.getLong("request_id"),
+                sequence = header.getLong("sequence"),
             ),
             payload,
         )
+        assertEquals(vector.getString("frame_hex"), CompanionProtocol.hex(frame))
+        assertEquals(ResourceGatewayProtocol.MESSAGE_TYPE, header.getInt("message_type"))
         assertEquals(
-            "5a43010002050001443322110100000021000000dc60172c" +
-                "018002000100028002000008038004001027000004000400000000000580010001",
-            CompanionProtocol.hex(frame),
+            CompanionProtocol.FLAG_ACK_REQUESTED or CompanionProtocol.FLAG_RETRIABLE,
+            header.getInt("flags"),
         )
 
         val response = ResourceGatewayProtocol.Response(
@@ -138,6 +139,24 @@ class PhoneResourceGatewayTest {
         ),
         ResourceGatewayProtocol.encodeRequest(defaultRequest(capability, maximumBytes)),
     )
+
+    private fun goldenVector(name: String): JSONObject {
+        val start = File(System.getProperty("user.dir") ?: ".").canonicalFile
+        val file = generateSequence(start) { it.parentFile }
+            .map { File(it, "protocol/golden-vectors.json") }
+            .firstOrNull { it.isFile }
+            ?: listOf(
+                File("protocol/golden-vectors.json"),
+                File("../protocol/golden-vectors.json"),
+                File("../../protocol/golden-vectors.json"),
+            ).firstOrNull { it.isFile }
+            ?: error("Could not locate protocol/golden-vectors.json from $start")
+        val vectors = JSONObject(file.readText()).getJSONArray("vectors")
+        return (0 until vectors.length())
+            .map { vectors.getJSONObject(it) }
+            .firstOrNull { it.getString("name") == name }
+            ?: error("Missing golden vector: $name")
+    }
 
     private fun decodeResponse(frame: ByteArray): ResourceGatewayProtocol.Response {
         val decoded = CompanionProtocol.decode(frame) as CompanionProtocol.DecodeResult.Success

@@ -1,5 +1,6 @@
 package dev.note4.companion
 
+import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 import java.io.File
@@ -21,14 +22,10 @@ class CompanionCoreTest {
 
     @Test
     fun fragmentsMatchTheCppGoldenVectorAndReassemble() {
-        val frame = CompanionProtocol.unhex(
-            "5a4301000205020144332211887766550e0000005faebb010180040078563412020002006f6b",
-        )
-        val expected = listOf(
-            "a70101002a0000005a4301000205020144332211887766",
-            "a70100002a000f00550e0000005faebb01018004007856",
-            "a70102002a001e003412020002006f6b",
-        )
+        val vector = goldenVector("command_with_required_revision_and_optional_text")
+        val frame = CompanionProtocol.unhex(vector.getString("frame_hex"))
+        val expectedArray = vector.getJSONArray("fragments_at_packet_capacity_23")
+        val expected = (0 until expectedArray.length()).map { expectedArray.getString(it) }
         val fragments = CompanionFragments.encode(frame, 42, 23)
         assertEquals(expected, fragments.map(CompanionProtocol::hex))
         val reassembler = CompanionFragments.Reassembler()
@@ -37,29 +34,32 @@ class CompanionCoreTest {
         assertArrayEquals(frame, reassembler.accept(fragments[2]))
     }
 
-    private val frameHex = "5a4301000205020144332211887766550e0000005faebb010180040078563412020002006f6b"
-
     @Test fun goldenVectorMatchesFirmware() {
-        val payload = CompanionProtocol.unhex("0180040078563412020002006f6b")
+        val vector = goldenVector("command_with_required_revision_and_optional_text")
+        val header = vector.getJSONObject("header")
+        val payload = CompanionProtocol.unhex(vector.getString("payload_hex"))
+        val frameHex = vector.getString("frame_hex")
         val frame = CompanionProtocol.encode(
             CompanionProtocol.Header(
-                messageClass = CompanionProtocol.MessageClass.COMMAND,
-                flags = 5,
-                messageType = 258,
-                requestId = 0x11223344,
-                sequence = 0x55667788,
+                messageClass = CompanionProtocol.MessageClass.fromWire(header.getInt("message_class"))!!,
+                flags = header.getInt("flags"),
+                messageType = header.getInt("message_type"),
+                requestId = header.getLong("request_id"),
+                sequence = header.getLong("sequence"),
             ), payload,
         )
         assertEquals(frameHex, CompanionProtocol.hex(frame))
         val result = CompanionProtocol.decode(frame)
         assertTrue(result is CompanionProtocol.DecodeResult.Success)
         val decoded = (result as CompanionProtocol.DecodeResult.Success).frame
-        assertEquals(258, decoded.header.messageType)
+        assertEquals(header.getInt("message_type"), decoded.header.messageType)
         assertEquals(2, CompanionProtocol.decodeTlvs(decoded.payload).size)
     }
 
     @Test fun mutationAndBoundsAreRejected() {
-        val frame = CompanionProtocol.unhex(frameHex)
+        val frame = CompanionProtocol.unhex(
+            goldenVector("command_with_required_revision_and_optional_text").getString("frame_hex"),
+        )
         for (index in frame.indices) {
             val corrupt = frame.copyOf().also { it[index] = (it[index].toInt() xor 1).toByte() }
             assertTrue("byte $index", CompanionProtocol.decode(corrupt) is CompanionProtocol.DecodeResult.Error)
@@ -194,6 +194,24 @@ class CompanionCoreTest {
         assertTrue(lifecycle.accept(ConnectionEvent.LOST))
         assertTrue(lifecycle.accept(ConnectionEvent.RETRY))
         assertEquals(ConnectionState.CONNECTING, lifecycle.state)
+    }
+
+    private fun goldenVector(name: String): JSONObject {
+        val start = File(System.getProperty("user.dir") ?: ".").canonicalFile
+        val file = generateSequence(start) { it.parentFile }
+            .map { File(it, "protocol/golden-vectors.json") }
+            .firstOrNull { it.isFile }
+            ?: listOf(
+                File("protocol/golden-vectors.json"),
+                File("../protocol/golden-vectors.json"),
+                File("../../protocol/golden-vectors.json"),
+            ).firstOrNull { it.isFile }
+            ?: error("Could not locate protocol/golden-vectors.json from $start")
+        val vectors = JSONObject(file.readText()).getJSONArray("vectors")
+        return (0 until vectors.length())
+            .map { vectors.getJSONObject(it) }
+            .firstOrNull { it.getString("name") == name }
+            ?: error("Missing golden vector: $name")
     }
 
     private fun put32(output: ByteArray, offset: Int, value: Long) {

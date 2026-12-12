@@ -88,7 +88,7 @@ object CompanionConnectionManager {
             publish(GattSnapshot(GattState.FAULT, "Could not save the selected Note4"))
             return false
         }
-        if (!client!!.prepareDevice(target)) return false
+        if (client?.prepareDevice(target) != true) return false
         selectedAddress = target
         return true
     }

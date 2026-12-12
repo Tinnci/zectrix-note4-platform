@@ -339,7 +339,9 @@ cli::ControlStatus TerminalApp::InspectApps(cli::ControlResult* result) {
     s.transitioning = scene_snapshot_.transitioning;
     for (std::size_t i = 0; i < s.depth; ++i) s.scenes[i] = {scene_snapshot_.states[i], scene_snapshot_.stack[i]};
     const auto views = ui_.InspectViews();
-    for (std::size_t i = 0; i < views.size(); ++i) {
+    static_assert(std::tuple_size_v<std::remove_cv_t<decltype(views)>> <=
+                  std::tuple_size_v<decltype(result->scenes.views)>);
+    for (std::size_t i = 0; i < views.size() && i < s.views.size(); ++i) {
         const auto& v = views[i];
         s.views[i] = {static_cast<int16_t>(v.bounds.x), static_cast<int16_t>(v.bounds.y),
             static_cast<int16_t>(v.bounds.width), static_cast<int16_t>(v.bounds.height),

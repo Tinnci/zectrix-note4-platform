@@ -24,7 +24,7 @@ public:
 
     virtual void OutputData(std::vector<int16_t>& data);
     virtual bool InputData(std::vector<int16_t>& data);
-    virtual void Start();
+    virtual bool Start();
 
     // Whether the underlying codec chip was brought up successfully. A codec
     // that failed to initialize still answers every getter below with the

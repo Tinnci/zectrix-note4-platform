@@ -7,6 +7,7 @@ import android.bluetooth.BluetoothGattCallback
 import android.bluetooth.BluetoothGattCharacteristic
 import android.bluetooth.BluetoothGattDescriptor
 import android.bluetooth.BluetoothProfile
+import android.bluetooth.BluetoothStatusCodes
 import android.content.Context
 import android.content.BroadcastReceiver
 import android.content.Intent
@@ -99,6 +100,7 @@ class BleGattClient(
     }
     private val pendingWrites = ArrayDeque<ByteArray>()
     private val reassembler = CompanionFragments.Reassembler()
+    private var bondReceiverRegistered = false
     private val bondReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             handleBondChanged(intent)
@@ -127,12 +129,27 @@ class BleGattClient(
     }
 
     init {
+        ensureBondReceiverRegistered()
+    }
+
+    private fun ensureBondReceiverRegistered() {
+        if (bondReceiverRegistered) return
         val filter = IntentFilter(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
         if (Build.VERSION.SDK_INT >= 33) {
             applicationContext.registerReceiver(bondReceiver, filter, Context.RECEIVER_EXPORTED)
         } else {
             applicationContext.registerReceiver(bondReceiver, filter)
         }
+        bondReceiverRegistered = true
+    }
+
+    private fun unregisterBondReceiver() {
+        if (!bondReceiverRegistered) return
+        try {
+            applicationContext.unregisterReceiver(bondReceiver)
+        } catch (_: IllegalArgumentException) {
+        }
+        bondReceiverRegistered = false
     }
 
     /** Connect only when no connection attempt or live transport is active. */
@@ -151,6 +168,7 @@ class BleGattClient(
             return false
         }
         closeInternal(report = false)
+        ensureBondReceiverRegistered()
         syncSession = CompanionSyncSession(requireNotNull(durableQueue))
         sessionId = sessionSequence.updateAndGet { if (it == Int.MAX_VALUE) 1 else it + 1 }
         report(GattState.CONNECTING, "Connecting to approved Note4")
@@ -187,6 +205,7 @@ class BleGattClient(
     @Synchronized
     fun close() {
         enrollment.clear()
+        unregisterBondReceiver()
         closeInternal(report = true)
     }
 
@@ -446,7 +465,6 @@ class BleGattClient(
         val previous = gatt
         gatt = null
         resetTransport()
-        try { previous?.disconnect() } catch (_: Exception) { }
         try { previous?.close() } catch (_: Exception) { }
         if (report) report(GattState.IDLE, "Not connected") else state = GattState.IDLE
     }
@@ -562,7 +580,7 @@ class BleGattClient(
     private fun writeDescriptor(gatt: BluetoothGatt, descriptor: BluetoothGattDescriptor): Boolean =
         if (Build.VERSION.SDK_INT >= 33) {
             gatt.writeDescriptor(descriptor, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE) ==
-                BluetoothGatt.GATT_SUCCESS
+                BluetoothStatusCodes.SUCCESS
         } else {
             descriptor.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
             gatt.writeDescriptor(descriptor)
@@ -575,7 +593,7 @@ class BleGattClient(
     ): Boolean = if (Build.VERSION.SDK_INT >= 33) {
         gatt.writeCharacteristic(
             characteristic, value, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT,
-        ) == BluetoothGatt.GATT_SUCCESS
+        ) == BluetoothStatusCodes.SUCCESS
     } else {
         characteristic.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
         characteristic.value = value

@@ -223,7 +223,10 @@ cli::ControlStatus PlatformDiagnostics::Inspect(const cli::ControlRequest& reque
             if (request.config == Config::WifiSet || request.config == Config::WifiClear) {
                 connectivity::WifiCredentials credentials{};
                 if (request.config == Config::WifiSet) {
-                    if (std::strlen(request.text1.data()) > 32) return cli::ControlStatus::kInvalidArgument;
+                    if (std::strlen(request.text1.data()) > connectivity::kMaximumWifiSsidBytes ||
+                        std::strlen(request.text2.data()) > connectivity::kMaximumWifiPassphraseBytes) {
+                        return cli::ControlStatus::kInvalidArgument;
+                    }
                     std::strcpy(credentials.ssid.data(), request.text1.data());
                     std::strcpy(credentials.passphrase.data(), request.text2.data());
                     if (!connectivity::ValidateWifiCredentials(credentials)) {
