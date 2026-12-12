@@ -108,6 +108,7 @@ struct note4_epd_t {
     bool shadow_valid = false;
     note4_epd_metrics_t metrics{};
     note4_epd_calibration_t calibration{};
+    int8_t last_temperature_c = 25;
 
     note4_epd_diff_t Analyze(const note4_epd_rect_t& rect,
                               const uint8_t* pixels, bool count_transitions = true) const {
@@ -409,6 +410,9 @@ struct note4_epd_t {
                 // byte encodings are unknown observations, never a fake 25 C.
                 metrics.temperature_centi_c = temperature <= 85 ? temperature * 100 : 0;
                 metrics.temperature_sampled_us = temperature <= 85 ? esp_timer_get_time() : -1;
+                if (temperature <= 85) {
+                    last_temperature_c = static_cast<int8_t>(temperature);
+                }
             }
         }
         if (err == ESP_ERR_NOT_SUPPORTED) {
@@ -574,28 +578,19 @@ struct note4_epd_t {
     }
 
     esp_err_t WriteGrayPass(int pass, const uint8_t* framebuffer, unsigned bits) {
-        std::array<uint8_t, 256> packed{};
-        if (bits == 2) {
-            uint8_t codes[4];
-            for (unsigned tone = 0; tone < 4; ++tone)
-                codes[tone] = ssd2683_waveform::CodeForLevel(
-                    pass, note4_epd_calibration_quantize(&calibration, (tone * 1000 + 1) / 3));
-            for (unsigned byte = 0; byte < packed.size(); ++byte)
-                packed[byte] =
-                    static_cast<uint8_t>((codes[byte >> 6] << 6) | (codes[(byte >> 4) & 3] << 4) |
-                                         (codes[(byte >> 2) & 3] << 2) | codes[byte & 3]);
-        }
         esp_err_t err = SendCommand(0x10);
-        if (err == ESP_OK) err = WaitBusy("4bpp RAM write");
+        if (err == ESP_OK) err = WaitBusy(bits == 2 ? "2bpp RAM write" : "4bpp RAM write");
         std::array<uint8_t, kNativeStride> line = {};
         for (int y = 0; err == ESP_OK && y < kHeight; ++y) {
             for (int byte_x = 0; byte_x < kNativeStride; ++byte_x) {
                 const size_t source =
                     static_cast<size_t>(y) * kWidth * bits / 8 + byte_x * (bits / 2);
-                const auto& codes = ssd2683_waveform::kPackedCodes[pass];
-                line[byte_x] = bits == 2 ? packed[framebuffer[source]]
-                                         : static_cast<uint8_t>((codes[framebuffer[source]] << 4) |
-                                                                codes[framebuffer[source + 1]]);
+                line[byte_x] =
+                    bits == 2
+                        ? ssd2683_waveform::kPackedGray4Codes[pass][framebuffer[source]]
+                        : static_cast<uint8_t>(
+                              (ssd2683_waveform::kPackedCodes[pass][framebuffer[source]] << 4) |
+                              ssd2683_waveform::kPackedCodes[pass][framebuffer[source + 1]]);
             }
             err = SendBytes(line.data(), line.size(), true);
         }
@@ -782,6 +777,14 @@ extern "C" esp_err_t note4_epd_read_metrics(note4_epd_handle_t handle, note4_epd
     return ESP_OK;
 }
 
+extern "C" esp_err_t note4_epd_last_temperature_c(note4_epd_handle_t handle, int8_t* temp_c) {
+    if (handle == nullptr || temp_c == nullptr) return ESP_ERR_INVALID_ARG;
+    MutexGuard guard(handle->mutex);
+    if (!guard.locked()) return ESP_ERR_TIMEOUT;
+    *temp_c = handle->last_temperature_c;
+    return ESP_OK;
+}
+
 extern "C" esp_err_t note4_epd_copy_shadow(note4_epd_handle_t handle,
                                               size_t offset,
                                               uint8_t* destination,
@@ -959,11 +962,13 @@ static esp_err_t RefreshGray(note4_epd_handle_t handle, const uint8_t* framebuff
     if (err == ESP_OK) {
         err = handle->DisplayOtpWhiteBase();
     }
+    const size_t pass_count = bits == 2 ? ssd2683_waveform::kVendorGray4RenderPassCount
+                                        : ssd2683_waveform::kVendorGray16RenderPassCount;
     bool session_open = false;
-    for (size_t pass = 0;
-         err == ESP_OK && pass < ssd2683_waveform::kVendorGray16RenderPassCount;
-         ++pass) {
-        const auto waveform = ssd2683_waveform::MakeGray16Waveform(handle->calibration, pass);
+    for (size_t pass = 0; err == ESP_OK && pass < pass_count; ++pass) {
+        const auto waveform =
+            bits == 2 ? ssd2683_waveform::MakeGray4Waveform(handle->calibration, pass)
+                      : ssd2683_waveform::MakeGray16Waveform(handle->calibration, pass);
         if (!session_open) {
             err = handle->InitExternalWaveform(waveform.data(), waveform.size());
             session_open = err == ESP_OK;

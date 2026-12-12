@@ -1,4 +1,5 @@
 #include "note4_display_telemetry.h"
+#include "../components/note4_epd/private_include/ssd2683_waveform.h"
 
 #include <cassert>
 #include <chrono>
@@ -125,6 +126,94 @@ void TestEnvironmentAndNumericalBounds() {
     assert(energy == UINT32_MAX);
 }
 
+void TestViscosityTemperatureScaling() {
+    PhysicsModel room;
+    assert(room.temperature_c() == 25);
+    assert(room.ViscosityKappaQ16() == kDebtOne);
+
+    // Warm clamping: >=15 C stays bit-exact at 1.0x (65536).
+    for (int8_t warm_c : {int8_t{15}, int8_t{20}, int8_t{25}, int8_t{40}, int8_t{85}}) {
+        assert(PhysicsModel::ViscosityKappaQ16ForTemp(warm_c) == kDebtOne);
+    }
+    // Cold Arrhenius viscosity knots and floor clamp.
+    assert(PhysicsModel::ViscosityKappaQ16ForTemp(10) == kDebtOne * 5 / 4);  // 1.25x = 81920
+    assert(PhysicsModel::ViscosityKappaQ16ForTemp(5) == kDebtOne * 3 / 2);   // 1.50x = 98304
+    assert(PhysicsModel::ViscosityKappaQ16ForTemp(0) == kDebtOne * 2);       // 2.00x = 131072
+    assert(PhysicsModel::ViscosityKappaQ16ForTemp(-10) == kDebtOne * 2);     // 2.00x clamped
+    // Strictly monotonic increase as temperature drops below 15 C.
+    for (int8_t t = 0; t < 15; ++t) {
+        assert(PhysicsModel::ViscosityKappaQ16ForTemp(t) >
+               PhysicsModel::ViscosityKappaQ16ForTemp(static_cast<int8_t>(t + 1)));
+    }
+
+    // Room-temp parity: 15 C, 25 C, 40 C produce identical predictions.
+    const PhysicsEnvironment env{2500, 3900, 0, 0};
+    const auto activity = Page(300);
+    const auto pred_default = room.Predict(activity, env, 0);
+    room.SetTemperatureC(15);
+    const auto pred_15 = room.Predict(activity, env, 0);
+    room.SetTemperatureC(40);
+    const auto pred_40 = room.Predict(activity, env, 0);
+    assert(pred_default.next.Peak() == pred_15.next.Peak() &&
+           pred_default.next.Peak() == pred_40.next.Peak());
+
+    // Cold environments promote full-clean refreshes earlier than room temp.
+    auto steps_to_full = [&](int8_t temp_c) -> unsigned {
+        PhysicsModel m;
+        m.SetTemperatureC(temp_c);
+        FrameActivity a;
+        a.window = {0, 0, 80, 75};
+        a.valid = true;
+        a.tiles[0].white_to_black = 300;
+        for (unsigned step = 1; step <= 256; ++step) {
+            std::swap(a.tiles[0].black_to_white, a.tiles[0].white_to_black);
+            const auto p = m.Predict(a, env, step * 1000000ULL);
+            if (p.RequiresFull()) return step;
+            m.Commit(p, step * 1000000ULL);
+        }
+        return 256;
+    };
+    const unsigned steps_25 = steps_to_full(25);
+    const unsigned steps_10 = steps_to_full(10);
+    const unsigned steps_5 = steps_to_full(5);
+    const unsigned steps_0 = steps_to_full(0);
+    assert(steps_0 < steps_5 && steps_5 < steps_10 && steps_10 < steps_25);
+}
+
+void TestGray4WaveformDescriptor() {
+    using namespace ssd2683_waveform;
+    assert(kVendorGray4RenderPassCount == 2);
+    assert(kGray4Passes.size() == 2);
+    assert(kVendorGray4RenderPassCount < kVendorGray16RenderPassCount);
+
+    // Every non-white 2bpp tone (0, 1, 2) must be driven in exactly one pass;
+    // white (tone 3) must remain hold (code 0) in every pass.
+    std::array<unsigned, 4> coverage{};
+    for (size_t pass = 0; pass < kGray4Passes.size(); ++pass) {
+        const auto& desc = kGray4Passes[pass];
+        assert(desc.tone_count >= 1 && desc.tone_count <= 3);
+        assert(desc.nominal_duration_ms > 0);
+        for (uint8_t tone = 0; tone < 4; ++tone) {
+            const uint8_t code = CodeForGray4Tone(pass, tone);
+            assert(code <= 3);
+            if (code != 0) ++coverage[tone];
+        }
+    }
+    assert(coverage[0] == 1 && coverage[1] == 1 && coverage[2] == 1 && coverage[3] == 0);
+
+    // Verify precomputed 2bpp packed LUT matches CodeForGray4Tone for all 256 byte values.
+    for (size_t pass = 0; pass < kVendorGray4RenderPassCount; ++pass) {
+        for (unsigned byte = 0; byte < 256; ++byte) {
+            const uint8_t expected = static_cast<uint8_t>(
+                (CodeForGray4Tone(pass, static_cast<uint8_t>((byte >> 6) & 3u)) << 6) |
+                (CodeForGray4Tone(pass, static_cast<uint8_t>((byte >> 4) & 3u)) << 4) |
+                (CodeForGray4Tone(pass, static_cast<uint8_t>((byte >> 2) & 3u)) << 2) |
+                CodeForGray4Tone(pass, static_cast<uint8_t>(byte & 3u)));
+            assert(kPackedGray4Codes[pass][byte] == expected);
+        }
+    }
+}
+
 void TestRing() {
     TelemetryRecorder ring;
     assert(ring.Read().count == 0);
@@ -175,6 +264,8 @@ int main(int argc, char** argv) {
     TestLifecycleAndDirtyBounds();
     TestModelEquations();
     TestEnvironmentAndNumericalBounds();
+    TestViscosityTemperatureScaling();
+    TestGray4WaveformDescriptor();
     TestRing();
     FILE* csv = argc == 2 ? std::fopen(argv[1], "w") : nullptr;
     assert(argc != 2 || csv);

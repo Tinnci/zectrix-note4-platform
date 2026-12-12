@@ -94,6 +94,10 @@ public:
                               const PhysicsEnvironment& environment, uint64_t now_us) const;
     void Commit(const PhysicsPrediction& prediction, uint64_t completed_us);
     void Clean(uint64_t completed_us);
+    void SetTemperatureC(int8_t temp_c) { temperature_c_ = temp_c; }
+    int8_t temperature_c() const { return temperature_c_; }
+    uint32_t ViscosityKappaQ16() const { return ViscosityKappaQ16ForTemp(temperature_c_); }
+    static uint32_t ViscosityKappaQ16ForTemp(int8_t temp_c);
     uint16_t EnvironmentGain(const PhysicsEnvironment& environment) const;
     bool EstimateEnergy(RefreshKind kind, uint32_t busy_us, uint32_t spi_bytes,
                         bool transitions_valid, uint32_t black_to_white,
@@ -103,6 +107,7 @@ private:
     PhysicsParameters parameters_;
     DebtState state_;
     uint64_t completed_us_ = 0;
+    int8_t temperature_c_ = 25;
 };
 
 }  // namespace note4::display
