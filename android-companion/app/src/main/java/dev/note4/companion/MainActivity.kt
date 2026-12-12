@@ -22,41 +22,10 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.safeDrawing
-import androidx.compose.foundation.layout.windowInsetsPadding
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Button
-import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
-import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.LoadingIndicator
-import androidx.compose.material3.MaterialExpressiveTheme
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
-import androidx.compose.material3.Typography
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.unit.dp
 import java.util.regex.Pattern
 import androidx.lifecycle.ViewModelProvider
 
@@ -73,20 +42,15 @@ class MainActivity : ComponentActivity() {
     private var readingProgress by mutableStateOf<ReaderProgress?>(null)
     private var actionNotice by mutableStateOf<String?>(null)
     private var readerNotice by mutableStateOf<String?>(null)
-    private val readerHandler = Handler(Looper.getMainLooper())
-    private val readerTick = object : Runnable {
-        override fun run() {
-            readingProgress = CompanionConnectionManager.readingProgress()
-            pendingUpdates = CompanionConnectionManager.pendingUpdates()
-            readerHandler.postDelayed(this, 1000)
-        }
-    }
     private var nfcAdapter: NfcAdapter? = null
     private var nfcPendingIntent: PendingIntent? = null
     private var nfcTechLists: Array<Array<String>> = arrayOf(arrayOf("android.nfc.tech.Ndef"))
     private var associationCount by mutableIntStateOf(0)
     private val connectionObserver: (GattSnapshot) -> Unit = { latest ->
-        runOnUiThread { snapshot = latest }
+        runOnUiThread {
+            snapshot = latest
+            refreshSyncState()
+        }
     }
     private val associationLauncher = registerForActivityResult(
         ActivityResultContracts.StartIntentSenderForResult(),
@@ -131,15 +95,50 @@ class MainActivity : ComponentActivity() {
         )
         refreshAssociations()
         observeApprovedDevice()
-        setContent { Note4CompanionScreen() }
+        setContent {
+            Note4CompanionScreen(
+                snapshot = snapshot,
+                associationCount = associationCount,
+                associationPending = associationPending,
+                approvedDevices = approvedDevices,
+                hasPendingTapWithoutApproval = CompanionConnectionManager.pendingTapAddress() != null && approvedAddress() == null,
+                actionNotice = actionNotice,
+                readingProgress = readingProgress,
+                readerNotice = readerNotice,
+                transfers = transfers,
+                hasOfflineQueue = CompanionConnectionManager.hasOfflineQueue(),
+                pendingUpdates = pendingUpdates,
+                onSelectDevice = { address ->
+                    CompanionConnectionManager.stop()
+                    CompanionConnectionManager.selectApproved(this@MainActivity, address)
+                    refreshSyncState()
+                    snapshot = actionSnapshot(GattState.IDLE, "Selected $address")
+                },
+                onCancelConnection = { CompanionConnectionManager.stop() },
+                onBeginAssociation = ::beginAssociation,
+                onReconnect = {
+                    CompanionConnectionManager.stop()
+                    connectApprovedDevice()
+                },
+                onConnect = ::connectApprovedDevice,
+                onResumeReadingProgress = { progress ->
+                    readerNotice = if (CompanionConnectionManager.sendReadingProgress(progress)) {
+                        "Position queued. On Note4, choose Use phone position."
+                    } else {
+                        "Could not save the position. Please try again."
+                    }
+                    refreshSyncState()
+                },
+            )
+        }
         if (savedInstanceState == null) handleNfcIntent(intent)
     }
 
     override fun onStart() {
         super.onStart()
         refreshAssociations()
+        refreshSyncState()
         CompanionConnectionManager.observe(connectionObserver)
-        readerTick.run()
     }
 
     override fun onResume() {
@@ -165,8 +164,12 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         CompanionConnectionManager.removeObserver(connectionObserver)
-        readerHandler.removeCallbacks(readerTick)
         super.onStop()
+    }
+
+    private fun refreshSyncState() {
+        readingProgress = CompanionConnectionManager.readingProgress()
+        pendingUpdates = CompanionConnectionManager.pendingUpdates()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -299,196 +302,4 @@ class MainActivity : ComponentActivity() {
 
     private fun approvedAddress(): String? = selectApprovedPeer(ApprovedDevices.addresses(this),
         CompanionConnectionManager.pendingTapAddress(), CompanionConnectionManager.preferredAddress())
-
-    @OptIn(ExperimentalMaterial3ExpressiveApi::class)
-    @androidx.compose.runtime.Composable
-    private fun Note4CompanionScreen() {
-        MaterialExpressiveTheme(
-            typography = Typography(),
-        ) {
-            Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surface) {
-                Column(
-                    modifier = Modifier.fillMaxSize()
-                        .windowInsetsPadding(WindowInsets.safeDrawing)
-                        .verticalScroll(rememberScrollState())
-                        .padding(horizontal = 24.dp, vertical = 28.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                ) {
-                    Text(
-                        "Note4",
-                        modifier = Modifier.fillMaxWidth(),
-                        style = MaterialTheme.typography.titleLarge,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    Spacer(Modifier.height(24.dp))
-                    ConnectionHero(snapshot)
-                    Spacer(Modifier.height(32.dp))
-                    PrimaryAction()
-                    actionNotice?.let {
-                        Spacer(Modifier.height(12.dp))
-                        Text(it, style = MaterialTheme.typography.bodyMedium)
-                    }
-                    if (approvedDevices.size > 1) approvedDevices.forEach { address ->
-                        androidx.compose.material3.TextButton(onClick = {
-                            CompanionConnectionManager.stop()
-                            CompanionConnectionManager.selectApproved(this@MainActivity, address)
-                            readingProgress = CompanionConnectionManager.readingProgress()
-                            snapshot = actionSnapshot(GattState.IDLE, "Selected $address")
-                        }) { Text(address) }
-                    }
-                    readingProgress?.let { progress ->
-                        Spacer(Modifier.height(24.dp))
-                        ReadingProgressCard(progress)
-                    }
-                    Spacer(Modifier.height(24.dp))
-                    CompanionExtras(transfers, CompanionConnectionManager.hasOfflineQueue(), pendingUpdates)
-                    Spacer(Modifier.height(24.dp))
-                    Diagnostics(snapshot, associationCount)
-                }
-            }
-        }
-    }
-
-    @OptIn(ExperimentalMaterial3ExpressiveApi::class)
-    @androidx.compose.runtime.Composable
-    private fun ConnectionHero(value: GattSnapshot) {
-        val active = value.state in setOf(
-            GattState.CONNECTING, GattState.DISCOVERING, GattState.SUBSCRIBING,
-            GattState.PAIRING, GattState.VERIFYING_LINK, GattState.NEGOTIATING_PROTOCOL,
-            GattState.SYNCHRONIZING,
-        )
-        Surface(
-            modifier = Modifier.size(104.dp),
-            shape = CircleShape,
-            color = when (value.state) {
-                GattState.READY -> MaterialTheme.colorScheme.primaryContainer
-                GattState.FAULT -> MaterialTheme.colorScheme.errorContainer
-                else -> MaterialTheme.colorScheme.secondaryContainer
-            },
-        ) {
-            Row(horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
-                if (active) LoadingIndicator(modifier = Modifier.size(54.dp))
-                else Text(
-                    when (value.state) {
-                        GattState.READY -> "Ready"
-                        GattState.FAULT -> "Error"
-                        else -> "Note4"
-                    },
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold,
-                )
-            }
-        }
-        Spacer(Modifier.height(24.dp))
-        Text(
-            when (value.state) {
-                GattState.CONNECTING -> "Connecting…"
-                GattState.DISCOVERING, GattState.SUBSCRIBING -> "Setting up the connection…"
-                GattState.PAIRING -> "Secure pairing required"
-                GattState.VERIFYING_LINK -> "Verifying secure link…"
-                GattState.NEGOTIATING_PROTOCOL -> "Starting the Note4 session…"
-                GattState.SYNCHRONIZING -> "Restoring saved updates…"
-                GattState.READY -> "Connected securely"
-                GattState.FAULT -> "Connection needs attention"
-                GattState.DISCONNECTED -> "Note4 is disconnected"
-                else -> if (associationCount == 0) "Pair your Note4" else "Ready to connect"
-            },
-            style = MaterialTheme.typography.headlineSmall,
-            fontWeight = FontWeight.Bold,
-            textAlign = TextAlign.Center,
-        )
-        Spacer(Modifier.height(8.dp))
-        Text(
-            value.detail,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            style = MaterialTheme.typography.bodyLarge,
-            textAlign = TextAlign.Center,
-        )
-    }
-
-    @androidx.compose.runtime.Composable
-    private fun PrimaryAction() {
-        val busy = snapshot.state in setOf(
-            GattState.CONNECTING, GattState.DISCOVERING, GattState.SUBSCRIBING,
-            GattState.PAIRING, GattState.VERIFYING_LINK, GattState.NEGOTIATING_PROTOCOL,
-            GattState.SYNCHRONIZING,
-        )
-        if (busy) {
-            FilledTonalButton(onClick = { CompanionConnectionManager.stop() }, modifier = Modifier.fillMaxWidth().height(56.dp)) {
-                Text("Cancel connection")
-            }
-        } else if (associationCount == 0 || CompanionConnectionManager.pendingTapAddress() != null && approvedAddress() == null) {
-            Button(onClick = ::beginAssociation, enabled = !associationPending, modifier = Modifier.fillMaxWidth().height(56.dp)) {
-                Text(if (associationPending) "Approve Note4 pairing…" else "Pair a Note4")
-            }
-        } else if (snapshot.state == GattState.READY) {
-            FilledTonalButton(
-                onClick = {
-                    CompanionConnectionManager.stop()
-                    connectApprovedDevice()
-                },
-                modifier = Modifier.fillMaxWidth().height(56.dp),
-            ) { Text("Reconnect & sync time") }
-        } else {
-            Button(
-                onClick = ::connectApprovedDevice,
-                enabled = !busy,
-                modifier = Modifier.fillMaxWidth().height(56.dp),
-            ) { Text(if (busy) "Connecting…" else "Connect") }
-        }
-    }
-
-    @androidx.compose.runtime.Composable
-    private fun ReadingProgressCard(progress: ReaderProgress) {
-        androidx.compose.material3.ElevatedCard(modifier = Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(20.dp)) {
-                Text("Reading progress", style = MaterialTheme.typography.titleMedium)
-                Spacer(Modifier.height(8.dp))
-                Text(progress.bookId, style = MaterialTheme.typography.bodyLarge)
-                Text("${progress.perMille / 10}.${progress.perMille % 10}% · ${if (progress.largeFont) 24 else 16} px")
-                Spacer(Modifier.height(12.dp))
-                FilledTonalButton(
-                    enabled = CompanionConnectionManager.hasOfflineQueue(),
-                    onClick = {
-                        readerNotice = if (CompanionConnectionManager.sendReadingProgress(progress)) {
-                            "Position queued. On Note4, choose Use phone position."
-                        } else {
-                            "Could not save the position. Please try again."
-                        }
-                    },
-                ) { Text("Resume this position") }
-                readerNotice?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
-            }
-        }
-    }
-
-    @androidx.compose.runtime.Composable
-    private fun Diagnostics(value: GattSnapshot, associations: Int) {
-        androidx.compose.material3.ElevatedCard(
-            modifier = Modifier.fillMaxWidth(),
-            colors = CardDefaults.elevatedCardColors(
-                containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-            ),
-        ) {
-            Column(Modifier.padding(20.dp)) {
-                Text("Connection details", style = MaterialTheme.typography.titleMedium)
-                Spacer(Modifier.height(14.dp))
-                DetailRow("Approved device", if (associations == 1) "Yes" else "$associations")
-                HorizontalDivider(Modifier.padding(vertical = 10.dp))
-                DetailRow("BLE transport", value.state.name.lowercase().replace('_', ' '))
-                HorizontalDivider(Modifier.padding(vertical = 10.dp))
-                DetailRow("Protocol", if (value.state == GattState.READY) "Negotiated" else "Not ready")
-                HorizontalDivider(Modifier.padding(vertical = 10.dp))
-                DetailRow("Received frames", value.receivedFrames.toString())
-            }
-        }
-    }
-
-    @androidx.compose.runtime.Composable
-    private fun DetailRow(label: String, value: String) {
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            Text(label, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            Text(value, fontWeight = FontWeight.Medium)
-        }
-    }
 }

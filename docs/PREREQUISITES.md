@@ -83,6 +83,22 @@ Use `gh milestone` for daily milestone operations, `gh issue` for issues, and
 fields. `gh-milestone` is optional command-syntax convenience only. It does
 not repair proxy transport EOF failures. It is not a prerequisite gate.
 
+## Windows on Arm (WSL2 linux-arm64)
+
+Windows on Arm (`arm64`) has no native `xtensa-esp-elf` ESP-IDF host binaries.
+Use **WSL2 (`Ubuntu-24.04`, `aarch64`)** so ESP-IDF, CMake, `uv`, Bun, JDK 21, and
+the host test suite run natively on `linux-arm64`:
+
+1. Install ESP-IDF `v6.1.1` (`esp32s3`) inside WSL2. In mainland China, set
+   `IDF_GITHUB_ASSETS="dl.espressif.cn/github_assets"` and configure `pip` /
+   `uv` to use `https://mirrors.nju.edu.cn/pypi/web/simple`.
+2. For Android builds on `linux-arm64`, AGP's default Maven `aapt2` is `x86_64`.
+   Install a native `aarch64` `aapt2` (e.g. `lzhiyong/android-sdk-tools`
+   `v37.0.0` `android-sdk-tools-static-aarch64.zip`) and set
+   `android.aapt2FromMavenOverride=/path/to/aapt2` in `~/.gradle/gradle.properties`.
+   You can also use `aria2c` to pre-seed `~/.gradle/wrapper/dists/` and
+   `~/.gradle/init.d/mirrors.gradle` to rewrite Maven/Google URLs to a mirror.
+
 ## EPD gate
 
 Keep optical analysis in the EPD Lab repository's own environment. Do not

@@ -16,6 +16,17 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    buildTypes {
+        release {
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
+            )
+        }
+    }
+
     buildFeatures {
         compose = true
     }
@@ -45,7 +56,14 @@ val buildCompanionFixtures = tasks.register<Exec>("buildCompanionFixtures") {
     inputs.files("${repository}/tools/build-companion-fixtures.sh",
         "${repository}/tools/companion_peer_host.cc", "${repository}/tools/book_web_host.cc")
     outputs.dir(companionFixtures)
-    commandLine("bash", "${repository}/tools/build-companion-fixtures.sh", companionFixtures.get().asFile.path)
+    val isWindows = System.getProperty("os.name").lowercase().contains("win")
+    if (isWindows) {
+        val repoUnix = repository.absolutePath.replace('\\', '/')
+        val outUnix = companionFixtures.get().asFile.absolutePath.replace('\\', '/')
+        commandLine("wsl", "bash", "-lc", "bash \"\$(wslpath -u '$repoUnix')/tools/build-companion-fixtures.sh\" \"\$(wslpath -u '$outUnix')\"")
+    } else {
+        commandLine("bash", "${repository}/tools/build-companion-fixtures.sh", companionFixtures.get().asFile.path)
+    }
 }
 tasks.withType<Test>().configureEach {
     dependsOn(buildCompanionFixtures)
