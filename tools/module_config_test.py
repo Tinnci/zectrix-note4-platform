@@ -62,7 +62,7 @@ class ModuleConfigTest(unittest.TestCase):
         saved.write_text("CONFIG_NOTE4_ENABLE_READER=y\n")
         # A cached build must also be rejected before idf.py fullclean runs.
         (developer / "CMakeCache.txt").write_text("existing developer cache\n")
-        (self.root / "build-minimal").symlink_to(developer, target_is_directory=True)
+        (self.root / "build-idf6-minimal").symlink_to(developer, target_is_directory=True)
         result = subprocess.run(["bash", str(script), "--profile", "minimal", "--clean"],
                                 capture_output=True, text=True)
         self.assertEqual(result.returncode, 1)
