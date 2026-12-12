@@ -124,16 +124,17 @@ struct EditorialFace {
     const uint8_t* data;
     int height;
     int size;
+    int baseline;
 };
 EditorialFace Face(Canvas::UiFace face) {
     switch (face) {
-        case Canvas::UiFace::Caption: return {std::begin(kEditorialCaptionGlyphs), std::end(kEditorialCaptionGlyphs), kEditorialCaptionData, kEditorialCaptionHeight, kEditorialCaptionSize};
-        case Canvas::UiFace::Navigation: return {std::begin(kEditorialNavigationGlyphs), std::end(kEditorialNavigationGlyphs), kEditorialNavigationData, kEditorialNavigationHeight, kEditorialNavigationSize};
-        case Canvas::UiFace::Selected: return {std::begin(kEditorialSelectedGlyphs), std::end(kEditorialSelectedGlyphs), kEditorialSelectedData, kEditorialSelectedHeight, kEditorialSelectedSize};
-        case Canvas::UiFace::Heading: return {std::begin(kEditorialHeadingGlyphs), std::end(kEditorialHeadingGlyphs), kEditorialHeadingData, kEditorialHeadingHeight, kEditorialHeadingSize};
-        case Canvas::UiFace::Compact: return {std::begin(kEditorialCompactGlyphs), std::end(kEditorialCompactGlyphs), kEditorialCompactData, kEditorialCompactHeight, kEditorialCompactSize};
-        case Canvas::UiFace::Label: return {std::begin(kEditorialLabelGlyphs), std::end(kEditorialLabelGlyphs), kEditorialLabelData, kEditorialLabelHeight, kEditorialLabelSize};
-        case Canvas::UiFace::Micro: return {std::begin(kEditorialMicroGlyphs), std::end(kEditorialMicroGlyphs), kEditorialMicroData, kEditorialMicroHeight, kEditorialMicroSize};
+        case Canvas::UiFace::Caption: return {std::begin(kEditorialCaptionGlyphs), std::end(kEditorialCaptionGlyphs), kEditorialCaptionData, kEditorialCaptionHeight, kEditorialCaptionSize, kEditorialCaptionSize - 1};
+        case Canvas::UiFace::Navigation: return {std::begin(kEditorialNavigationGlyphs), std::end(kEditorialNavigationGlyphs), kEditorialNavigationData, kEditorialNavigationHeight, kEditorialNavigationSize, kEditorialNavigationSize - 1};
+        case Canvas::UiFace::Selected: return {std::begin(kEditorialSelectedGlyphs), std::end(kEditorialSelectedGlyphs), kEditorialSelectedData, kEditorialSelectedHeight, kEditorialSelectedSize, kEditorialSelectedSize - 1};
+        case Canvas::UiFace::Heading: return {std::begin(kEditorialHeadingGlyphs), std::end(kEditorialHeadingGlyphs), kEditorialHeadingData, kEditorialHeadingHeight, kEditorialHeadingSize, kEditorialHeadingSize - 1};
+        case Canvas::UiFace::Compact: return {std::begin(kEditorialCompactGlyphs), std::end(kEditorialCompactGlyphs), kEditorialCompactData, kEditorialCompactHeight, kEditorialCompactSize, kEditorialCompactSize - 1};
+        case Canvas::UiFace::Label: return {std::begin(kEditorialLabelGlyphs), std::end(kEditorialLabelGlyphs), kEditorialLabelData, kEditorialLabelHeight, kEditorialLabelSize, kEditorialLabelSize - 1};
+        case Canvas::UiFace::Micro: return {std::begin(kEditorialMicroGlyphs), std::end(kEditorialMicroGlyphs), kEditorialMicroData, kEditorialMicroHeight, kEditorialMicroSize, kEditorialMicroSize};
     }
     return Face(Canvas::UiFace::Navigation);
 }
@@ -181,8 +182,16 @@ void Canvas::UiText(int x, int y, const char* text, int max_width, UiFace name, 
                     FillClipped(*this, cursor + col, int64_t(y) + glyph->top + row, 1, 1, !inverted);
             }
         } else {
+            // Align 16-row fallback glyphs (14px BDF ascent) to the editorial face baseline.
+            const auto fallback = UiGlyph(cp);
+            const int advance = fallback.width * face.size / 16;
+            if (inverted) FillClipped(*this, cursor, y, advance, face.height, true);
+            const int fallback_ascent = (face.size * 14 + 8) / 16;
+            const int fallback_top = std::clamp(face.baseline - fallback_ascent,
+                                                0, std::max(0, face.height - face.size));
             // Arbitrary document names retain Unicode coverage without a full CJK font.
-            PaintGlyph(*this, cursor, int64_t(y) + 2, cp, UiGlyph(cp), face.size, TextStyle::Regular, inverted);
+            PaintGlyph(*this, cursor, int64_t(y) + fallback_top, cp, fallback, face.size,
+                       TextStyle::Regular, inverted);
         }
 #if defined(NOTE4_FONT_TRACE) && NOTE4_FONT_TRACE
         const unsigned role_index = static_cast<unsigned>(name);

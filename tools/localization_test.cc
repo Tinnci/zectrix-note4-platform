@@ -424,22 +424,47 @@ void TestTypography() {
             assert(Ink(canvas, x, y) == dilated);
         }
     }
-    for (auto style : {TextStyle::Bold, TextStyle::Italic, TextStyle::Bold | TextStyle::Italic}) {
-        canvas.Clear(); expected.Clear();
-        canvas.Text(8, 20, "中", 1, false, style);
-        expected.Text(8, 20, "中", 1, false, TextStyle::Underline);
-        assert(std::memcmp(canvas.data(), expected.data(), canvas.size()) == 0);
-        assert(canvas.TextHeight("中", 1, style) == 18);
+    // Dense/CJK styles must remain visually distinct instead of collapsing Bold & Italic into Underline.
+    {
+        const TextStyle styles[] = {TextStyle::Regular, TextStyle::Bold, TextStyle::Italic,
+                                    TextStyle::Bold | TextStyle::Italic, TextStyle::Underline};
+        for (int scale : {1, 2}) {
+            std::array<Canvas, 5> rendered{};
+            for (std::size_t i = 0; i < std::size(styles); ++i) {
+                rendered[i].Clear();
+                rendered[i].Text(8, 20, "中", scale, false, styles[i]);
+            }
+            for (std::size_t i = 0; i < std::size(styles); ++i)
+                for (std::size_t j = i + 1; j < std::size(styles); ++j)
+                    assert(std::memcmp(rendered[i].data(), rendered[j].data(), rendered[i].size()) != 0);
+        }
+        // At 16px (<20px), Bold uses a 2px bottom bar and Italic uses a centered emphasis dot.
+        const int base_w = canvas.TextWidth("中", 1);
+        assert(canvas.TextWidth("中", 1, TextStyle::Bold) == base_w);
+        assert(canvas.TextHeight("中", 1, TextStyle::Bold) == 19);
+        assert(canvas.TextHeight("中", 1, TextStyle::Italic) == 19);
+        assert(canvas.TextHeight("中", 1, TextStyle::Underline) == 18);
+        // At 32px (>=20px), Bold uses controlled 1px horizontal emboldening without extra height.
+        assert(canvas.TextWidth("中", 2, TextStyle::Bold) == base_w * 2 + 1);
+        assert(canvas.TextHeight("中", 2, TextStyle::Bold) == 32);
+        assert(canvas.TextHeight("中", 2, TextStyle::Italic) == 35);
+        assert(canvas.TextWidth("中", 2, TextStyle::Bold | TextStyle::Italic) == base_w * 2 + 1);
+        assert(canvas.TextHeight("中", 2, TextStyle::Bold | TextStyle::Italic) == 35);
     }
+    // Dim dithers Latin/ASCII glyphs but keeps dense/CJK 1bpp strokes solid.
     canvas.Clear(); expected.Clear();
-    canvas.Text(8, 20, "Dim text 中文阅读", 1, false, TextStyle::Dim);
-    expected.Text(8, 20, "Dim text 中文阅读");
+    canvas.Text(8, 20, "Dim text ", 1, false, TextStyle::Dim);
+    expected.Text(8, 20, "Dim text ");
     unsigned regular_ink = 0, dim_ink = 0;
-    for (int y = 20; y < 36; ++y) for (int x = 8; x < 300; ++x) {
+    for (int y = 20; y < 36; ++y) for (int x = 8; x < 160; ++x) {
         assert(!Ink(canvas, x, y) || Ink(expected, x, y));
         regular_ink += Ink(expected, x, y); dim_ink += Ink(canvas, x, y);
     }
     assert(dim_ink * 2 > regular_ink && dim_ink < regular_ink);
+    canvas.Clear(); expected.Clear();
+    canvas.Text(8, 20, "中文阅读", 1, false, TextStyle::Dim);
+    expected.Text(8, 20, "中文阅读");
+    assert(std::memcmp(canvas.data(), expected.data(), canvas.size()) == 0);
     canvas.Clear();
     canvas.Text(8, 20, "OK", 1, false, TextStyle::Keycap);
     const int box_width = canvas.TextWidth("OK", 1, TextStyle::Keycap);
@@ -534,6 +559,38 @@ void TestEditorialTypography() {
         clipped.UiText(INT_MAX, INT_MAX, text, 90, face);
         clipped.UiText(INT_MIN, INT_MIN, text, 90, face);
         clipped.UiText(10, 20, nullptr, 90, face);
+
+        // Inverted UiText on a white canvas must fill the full cell background for
+        // out-of-subset fallback glyphs just like editorial glyphs.
+        Canvas inv_on_white;
+        inv_on_white.Clear(true);
+        const char* fallback_text = "😀";
+        const int fb_width = inv_on_white.UiTextWidth(fallback_text, face);
+        const int fb_height = Canvas::UiTextHeight(face);
+        inv_on_white.UiText(10, 20, fallback_text, 90, face, true);
+        unsigned black_inside = 0;
+        for (int y = 20; y < 20 + fb_height; ++y)
+            for (int x = 10; x < 10 + fb_width; ++x)
+                black_inside += Ink(inv_on_white, x, y);
+        // Background fill covers the majority of the cell, with white glyph strokes cut out.
+        assert(black_inside > static_cast<unsigned>(fb_width * fb_height / 3));
+        // Top and bottom border rows inside the cell must be filled black.
+        assert(Ink(inv_on_white, 10, 20) && Ink(inv_on_white, 10, 20 + fb_height - 1));
+    }
+    // Verify fallback baseline alignment: Caption (14px) aligns at y+1 instead of old y+2.
+    {
+        Canvas fb;
+        fb.Clear();
+        fb.UiText(10, 20, "😀", 60, Canvas::UiFace::Caption);
+        bool has_ink_above_bottom = false;
+        for (int y = 20; y < 20 + Canvas::UiTextHeight(Canvas::UiFace::Caption); ++y)
+            for (int x = 10; x < 40; ++x)
+                has_ink_above_bottom |= Ink(fb, x, y);
+        assert(has_ink_above_bottom);
+        // Bottom 3 rows (y+15..y+17) of the 18px Caption line box stay clear of a 14px fallback at y+1.
+        for (int y = 35; y < 38; ++y)
+            for (int x = 10; x < 40; ++x)
+                assert(!Ink(fb, x, y));
     }
     Canvas regular, bold;
     regular.Clear(); bold.Clear();
