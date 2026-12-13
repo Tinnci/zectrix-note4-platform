@@ -9,6 +9,7 @@
 #include "note4_reader_controller.h"
 #include "note4_font_pack.h"
 #include "note4_launcher_controller.h"
+#include "note4_quick_inspector.h"
 #include "note4_reading_overview.h"
 #include "note4_foreground_dispatch.h"
 #include "note4_button_buffer.h"
@@ -1520,10 +1521,10 @@ void TestLauncherComposition() {
     ClearTraffic();
     assert(launcher.Handle(down).decision == LauncherDecision::RenderFast);
     assert(ui.ShowLauncher(launcher, clock, reading, false) == ESP_OK);
-    assert(std::memcmp(before.data(), ui.canvas().data(), 156 * 50) == 0);
+    assert(std::memcmp(before.data(), ui.canvas().data(), 88 * 50) == 0);
     const auto dirty = ReferenceDirty(before, {0, 0, 400, 300}, ui.canvas().data());
-    assert(dirty.y >= 156 && dirty.y + dirty.height <= 188);
-    // Selection changes rails and label weight, not the date or fixed dot band.
+    assert(dirty.y >= 88 && dirty.y + dirty.height <= 184);
+    // Selection updates only Row 1 of the 3x2 App Deck, leaving header and reading strip untouched.
     unsigned changed = 0;
     for (int y = 0; y < 300; ++y) for (int x = 0; x < 400; ++x)
         changed += Bit(before.data(), 50, x, y) != Bit(ui.canvas().data(), 50, x, y);
@@ -2645,10 +2646,11 @@ void TestStableFocus() {
         unsigned changed = 0;
         for (std::size_t i = 0; i < before.size(); ++i)
             changed += __builtin_popcount(static_cast<unsigned>(before.data()[i] ^ ui.canvas().data()[i]));
-        assert(changed >= 144 && changed < 1024);
-        // Title, date, reading summary and fixed dots must not react to focus.
+        // Swiss App Deck uses inverted rounded tiles for focus while keeping
+        // status bar, header, and compact reading strip pixel-identical.
+        assert(changed >= 144 && changed < 32000);
         assert(std::memcmp(before.data(), ui.canvas().data(),
-                           156 * ui.canvas().width() / 8) == 0);
+                           88 * ui.canvas().width() / 8) == 0);
         assert(Inspect(*service).last_refresh == note4::display::RefreshKind::kPartial1Bpp);
         ClearTraffic();
         assert(ui.ShowLauncher(launcher, {}, {}, false) == ESP_OK && packets.empty());
@@ -3238,6 +3240,77 @@ void TestStickerCarouselComposition() {
     std::puts("PASS: 3-card Muji/Swiss sticker carousel composition, portrait/landscape, and zero-allocation checks.");
 }
 
+void TestQuickInspectorAndCard4Composition() {
+    Reset();
+    auto service = CreateService();
+    UiEngine ui(service.get());
+
+    note4::app::QuickInspectorController controller;
+    controller.Open();
+    note4::app::QuickInspectorSnapshot snap{};
+    snap.ble_connected = true;
+    snap.hub_psk_provisioned = true;
+    snap.ble_mtu = 256;
+    snap.ble_rssi_dbm = -34;
+    snap.has_last_sync = true;
+    snap.last_sync_age_s = 12;
+    snap.rev_weather = 11;
+    snap.rev_todo = 1;
+    snap.rev_alert = 1;
+    snap.rev_pill = 2;
+    snap.rev_card = 3;
+    snap.battery_valid = true;
+    snap.battery_mv = 4116;
+    snap.battery_percent = 97;
+    snap.panel_temp_deci_c = 220;
+    snap.daily_energy_mj = 198;
+    snap.free_heap_kb = 90;
+    snap.epd_partial_count = 14;
+    snap.epd_full_count = 2;
+    snap.wake_count = 8;
+
+    note4::log::LogBuffer logs;
+    logs.Push(note4::log::LogLevel::kInfo, "I (51110) ble: hub_hmac_ok mtu=256");
+    logs.Push(note4::log::LogLevel::kInfo, "I (51200) sync: 0x0104 weather r11");
+    logs.Push(note4::log::LogLevel::kWarn, "W (51350) epd: partial_slow 910ms");
+    snap.log_count = logs.CopyRecent(snap.logs.data(), snap.logs.size());
+
+    // Prime portrait scratch buffer once, then verify strict zero heap allocations
+    // across Landscape, LogScroll, Portrait, and Card 4 bitmap draws.
+    assert(service->SetOrientation(note4::display::DisplayOrientation::Portrait) == ESP_OK);
+    assert(ui.ShowQuickInspector(controller, snap, true) == ESP_OK);
+    assert(service->SetOrientation(note4::display::DisplayOrientation::Standard) == ESP_OK);
+    assert(ui.ShowQuickInspector(controller, snap, true) == ESP_OK);
+
+    const std::size_t live = allocations.size();
+    const auto allocated = heap_allocations, objects = nothrow_allocations;
+    // Enter log-scroll mode and render fast update.
+    controller.Handle({note4::sdk::Button::Up, note4::sdk::InputAction::Click}, snap.log_count);
+    controller.Handle({note4::sdk::Button::Ok, note4::sdk::InputAction::Click}, snap.log_count);
+    assert(ui.ShowQuickInspector(controller, snap, false) == ESP_OK);
+    // Portrait orientation check (zero extra allocations).
+    assert(service->SetOrientation(note4::display::DisplayOrientation::Portrait) == ESP_OK);
+    assert(ui.ShowQuickInspector(controller, snap, true) == ESP_OK);
+    assert(service->SetOrientation(note4::display::DisplayOrientation::Standard) == ESP_OK);
+
+    // Card 4 server-rendered 1bpp bitmap check inside ShowStickerCarousel.
+    std::array<uint8_t, note4::app::SleepCoverSnapshot::kCustomCardBytes> card4{};
+    card4.fill(0xFF);
+    for (std::size_t i = 0; i < 50; ++i) card4[32 * 50 + i] = 0x00;
+    note4::app::SleepCoverSnapshot card_snap{};
+    card_snap.sticker_mode = true;
+    card_snap.custom_card_1bpp = card4.data();
+    card_snap.custom_card_size = card4.size();
+    card_snap.custom_card_revision = 42;
+    card_snap.carousel_card = 3;
+    assert(card_snap.CarouselCount() == 4);
+    assert(ui.ShowStickerCarousel(card_snap, false) == ESP_OK);
+    assert(allocations.size() == live && heap_allocations == allocated && nothrow_allocations == objects);
+
+    service.reset();
+    std::puts("PASS: 1-gesture Quick Inspector & Card 4 bitmap zero-allocation UI composition tests.");
+}
+
 int main() {
     const char* language = std::getenv("NOTE4_UI_LANGUAGE");
     note4::i18n::SetLanguage(language && std::strcmp(language, "zh") == 0 ?
@@ -3276,6 +3349,7 @@ int main() {
     TestRecoveryComposition();
     TestSleepCoverComposition();
     TestStickerCarouselComposition();
+    TestQuickInspectorAndCard4Composition();
     TestPageShellHeaders();
     TestStableFocus();
     TestPageShellScrollbars();

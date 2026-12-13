@@ -60,6 +60,9 @@ struct ConnectivitySnapshot {
     bool peer_authorized = false;
     bool sync_converged = false;
     std::size_t pending_durable_states = 0;
+    uint16_t ble_mtu = 23;
+    bool has_last_sync = false;
+    uint32_t last_sync_age_s = 0;
     bool wifi_credentials_available = false;
     companion::UserConnectivityPolicy user_policy = companion::UserConnectivityPolicy::kOffline;
     bool resource_busy = false;
@@ -119,6 +122,16 @@ public:
         std::size_t adpcm_size = 0;
     };
     bool TakeAudioCommand(AudioCommand* command);
+    // Server-rendered 400x300 1bpp bitmap card mailbox populated from BLE kStream.
+    struct CardBitmapUpdate {
+        bool valid = false;
+        bool clear = false;
+        bool auto_focus = false;
+        uint32_t revision = 0;
+        std::unique_ptr<uint8_t[]> pixels_1bpp;
+        std::size_t size = 0;
+    };
+    bool TakeCardBitmap(CardBitmapUpdate* update);
     // Provisions or clears the 32-byte N4-HAB v1/v2 pre-shared key ("hub_psk" in NVS).
     ConnectivityResult SetHubPsk(const uint8_t key[companion::kHubPskSize]);
     ConnectivityResult ClearHubPsk();

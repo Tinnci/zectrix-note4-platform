@@ -93,7 +93,16 @@ struct SleepCoverSnapshot {
     bool audio_muted = false;
     bool quiet_hours_active = false;
     static constexpr uint8_t kCarouselCardCount = 3;
-    uint8_t carousel_card = 0;  // 0 = Clock, 1 = Weather/Alert/Timer, 2 = To-Do & Shopping
+    static constexpr uint8_t kMaxCarouselCardCount = 4;
+    static constexpr std::size_t kCustomCardBytes = 15000;  // 400x300 1bpp
+    const uint8_t* custom_card_1bpp = nullptr;
+    std::size_t custom_card_size = 0;
+    uint32_t custom_card_revision = 0;
+    uint8_t CarouselCount() const {
+        return (custom_card_1bpp != nullptr && custom_card_size == kCustomCardBytes)
+            ? kMaxCarouselCardCount : kCarouselCardCount;
+    }
+    uint8_t carousel_card = 0;  // 0 = Clock, 1 = Weather/Alert/Timer, 2 = To-Do, 3 = HA Bitmap Card
     bool sticker_mode = false;
     std::array<char, 24> sync_source{};
 };

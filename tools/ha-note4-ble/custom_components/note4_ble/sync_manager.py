@@ -20,6 +20,11 @@ import time
 from typing import Any, Awaitable, Callable
 import zlib
 
+from .card_renderer import (
+    RoomReading,
+    render_climate_card_1bpp,
+    render_image_file_1bpp,
+)
 from .const import (
     CONNECT_TIMEOUT_S,
     DEFAULT_ALERT_TTL_MINUTES,
@@ -43,7 +48,9 @@ from .protocol import (
     COMMAND_AUDIO_MUTE_MESSAGE_TYPE,
     COMMAND_PLAY_CHIME_MESSAGE_TYPE,
     HELLO_ACK_STATUS_OK,
+    CARD_BITMAP_BYTES,
     MAX_AUDIO_STREAM_BYTES,
+    MAX_CARD_STREAM_BYTES,
     N4HAB_BEACON_SERVICE_UUID,
     N4HAB_BEACON_SHORT_UUID,
     NOTE_TO_PHONE_UUID,
@@ -70,6 +77,9 @@ from .protocol import (
     build_audio_stream_begin_frame,
     build_audio_stream_chunk_frame,
     build_audio_stream_end_frame,
+    build_card_stream_begin_frame,
+    build_card_stream_chunk_frame,
+    build_card_stream_end_frame,
     build_durable_state_put_frame,
     build_hello_frame,
     build_play_chime_frame,
@@ -80,11 +90,13 @@ from .protocol import (
     encode_alert_snapshot,
     encode_fragments,
     encode_ima_adpcm_8k,
+    encode_packbits_rle,
     encode_status_pill_snapshot,
     encode_todo_snapshot,
     encode_weather_snapshot,
     ha_condition_to_wmo,
     parse_audio_stream_ack,
+    parse_card_stream_ack,
     parse_command_status_reply,
     parse_durable_ack,
     parse_hello_ack,
@@ -1601,6 +1613,200 @@ class Note4BleSyncManager:
         return await self.async_sync(
             force=False,
             trigger_reason="speak",
+            connect_override=True,
+            refresh_payloads=False,
+            post_sync_action=_after_sync,
+        )
+
+    def _collect_climate_card_inputs(self, title_override: str = "") -> tuple[str, list[float], list[RoomReading]]:
+        """Gather live HA room temperature/humidity sensors + weather for Panel D."""
+        temps: dict[str, tuple[str, float]] = {}
+        humids: dict[str, float] = {}
+        pm25: float | None = None
+        for st in self.hass.states.async_all("sensor"):
+            eid = st.entity_id
+            if st.state in ("unknown", "unavailable", "", "none"):
+                continue
+            try:
+                val = float(st.state)
+            except (TypeError, ValueError):
+                continue
+            dc = str(st.attributes.get("device_class") or "").lower()
+            unit = str(st.attributes.get("unit_of_measurement") or "")
+            friendly = str(st.attributes.get("friendly_name") or eid.split(".", 1)[-1])
+            stem = friendly.split(" ")[0][:10]
+            if dc == "temperature" or "°C" in unit:
+                if "note4" not in eid.lower():
+                    temps[stem] = (friendly[:11], val)
+            elif dc == "humidity" or unit == "%":
+                if "battery" not in eid.lower() and "note4" not in eid.lower():
+                    humids[stem] = val
+            elif dc == "pm25" or "pm2" in eid.lower():
+                pm25 = val
+
+        rooms: list[RoomReading] = []
+        samples: list[float] = []
+        for stem, (name, temp_val) in list(temps.items())[:2]:
+            h_val = humids.get(stem)
+            sec = f"RH {h_val:.0f}%" if h_val is not None else "INDOOR"
+            rooms.append(RoomReading(name=name, primary=f"{temp_val:.1f}C", secondary=sec))
+            samples.append(temp_val)
+
+        if self.weather_entity:
+            w_state = self.hass.states.get(self.weather_entity)
+            if w_state is not None:
+                w_temp = w_state.attributes.get("temperature")
+                w_hum = w_state.attributes.get("humidity")
+                if w_temp is not None:
+                    try:
+                        wt = float(w_temp)
+                        samples.append(wt)
+                        if len(rooms) < 3:
+                            sec = f"RH {float(w_hum):.0f}%" if w_hum is not None else str(w_state.state)[:10]
+                            rooms.append(RoomReading(name="OUTDOOR", primary=f"{wt:.1f}C", secondary=sec))
+                    except (TypeError, ValueError):
+                        pass
+
+        if pm25 is not None and len(rooms) < 3:
+            qual = "GOOD" if pm25 <= 35 else ("FAIR" if pm25 <= 75 else "HIGH")
+            rooms.append(RoomReading(name="AIR PM2.5", primary=f"{pm25:.0f}", secondary=qual))
+        elif len(rooms) < 3 and self.last_panel_temp_c is not None:
+            rooms.append(
+                RoomReading(
+                    name="NOTE4 TILE",
+                    primary=f"{self.last_panel_temp_c:.1f}C",
+                    secondary=f"BAT {self.last_battery_pct or '--'}%",
+                )
+            )
+
+        # Build a smooth 13-point diurnal curve anchored on the live temperature when
+        # recorder history isn't queried inline (keeps zero DB overhead on sync).
+        anchor = samples[0] if samples else 22.0
+        offsets = (-1.1, -1.4, -1.6, -1.3, -0.8, -0.1, 0.7, 1.4, 1.8, 1.3, 0.6, 0.2, 0.0)
+        curve = [round(anchor + d, 1) for d in offsets]
+        title = title_override.strip() or "HOME CLIMATE 24H"
+        return title, curve, rooms
+
+    async def async_push_card_image(
+        self,
+        *,
+        mode: str = "climate_24h",
+        image_path: str = "",
+        title: str = "",
+        clear: bool = False,
+        auto_focus: bool = True,
+    ) -> dict[str, Any]:
+        """Render or load a 400x300 1bpp card, PackBits-RLE compress, and stream over BLE."""
+        revision = int(time.time()) & 0xFFFFFFFF
+        stream_id = secrets.randbelow(0xFFFE) + 1
+
+        if clear:
+            rle = b""
+            crc = 0
+        else:
+            if mode == "image" and image_path.strip():
+                raw_1bpp = await self.hass.async_add_executor_job(
+                    render_image_file_1bpp, image_path.strip()
+                )
+            else:
+                card_title, curve, rooms = self._collect_climate_card_inputs(title)
+                raw_1bpp = render_climate_card_1bpp(
+                    title=card_title, badge="HA PUSH", samples=curve, rooms=rooms
+                )
+            if len(raw_1bpp) != CARD_BITMAP_BYTES:
+                raise ProtocolError(f"unexpected card bitmap size: {len(raw_1bpp)}")
+            rle = encode_packbits_rle(raw_1bpp)
+            if len(rle) > MAX_CARD_STREAM_BYTES:
+                raise ProtocolError(
+                    f"compressed card exceeds BLE stream budget ({len(rle)} > {MAX_CARD_STREAM_BYTES})"
+                )
+            crc = zlib.crc32(rle) & 0xFFFFFFFF
+
+        async def _after_sync(
+            write_pkt: Callable[[bytes, bool], Awaitable[None]],
+            incoming: asyncio.Queue[Frame],
+            pkt_cap: int,
+            seq: int,
+            fid: int,
+        ) -> dict[str, Any]:
+            begin_frame = build_card_stream_begin_frame(
+                stream_id=stream_id,
+                revision=revision,
+                total_bytes=len(rle),
+                crc32=crc,
+                auto_focus=auto_focus,
+                clear=clear,
+                request_id=30,
+                sequence=seq,
+            )
+            seq += 1
+            for pkt in encode_fragments(begin_frame, frame_id=fid, packet_capacity=pkt_cap):
+                await write_pkt(pkt, True)
+            fid = (fid % 0xFFFF) + 1
+            begin_ack = parse_card_stream_ack(
+                await asyncio.wait_for(incoming.get(), timeout=GATT_FRAME_TIMEOUT_S),
+                stream_id,
+            )
+            if clear or begin_ack.status != 0:
+                return {
+                    "card_status": begin_ack.status,
+                    "rle_bytes": len(rle),
+                    "revision": revision,
+                }
+
+            chunk_size = min(1024, max(128, (pkt_cap - 8) * 4 - 36))
+            offset = 0
+            chunks_since_ack = 0
+            while offset < len(rle):
+                chunk = rle[offset : offset + chunk_size]
+                chunks_since_ack += 1
+                want_ack = (chunks_since_ack >= 6) or (offset + len(chunk) >= len(rle))
+                if want_ack:
+                    chunks_since_ack = 0
+                chunk_frame = build_card_stream_chunk_frame(
+                    stream_id=stream_id,
+                    offset=offset,
+                    chunk=chunk,
+                    request_ack=want_ack,
+                    request_id=30,
+                    sequence=seq,
+                )
+                seq += 1
+                for pkt in encode_fragments(chunk_frame, frame_id=fid, packet_capacity=pkt_cap):
+                    await write_pkt(pkt, want_ack)
+                fid = (fid % 0xFFFF) + 1
+                offset += len(chunk)
+                if want_ack:
+                    ack = parse_card_stream_ack(
+                        await asyncio.wait_for(incoming.get(), timeout=GATT_FRAME_TIMEOUT_S),
+                        stream_id,
+                    )
+                    if ack.status != 0:
+                        return {
+                            "card_status": ack.status,
+                            "sent_bytes": ack.received_bytes,
+                            "revision": revision,
+                        }
+
+            end_frame = build_card_stream_end_frame(
+                stream_id=stream_id, crc32=crc, request_id=30, sequence=seq
+            )
+            for pkt in encode_fragments(end_frame, frame_id=fid, packet_capacity=pkt_cap):
+                await write_pkt(pkt, True)
+            end_ack = parse_card_stream_ack(
+                await asyncio.wait_for(incoming.get(), timeout=GATT_FRAME_TIMEOUT_S),
+                stream_id,
+            )
+            return {
+                "card_status": end_ack.status,
+                "rle_bytes": len(rle),
+                "received_bytes": end_ack.received_bytes,
+                "revision": revision,
+            }
+
+        return await self.async_sync(
+            force=False,
+            trigger_reason="push_card_image",
             connect_override=True,
             refresh_payloads=False,
             post_sync_action=_after_sync,

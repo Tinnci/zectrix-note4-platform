@@ -490,34 +490,6 @@ esp_err_t UiEngine::ShowSettings(const note4::app::SettingsController& settings,
     return page.Commit(full_refresh);
 }
 
-esp_err_t UiEngine::ShowConnectivity(const char* state,
-                                          const char* status,
-                                          const char* passkey,
-                                          size_t selected,
-                                          bool full_refresh) {
-    DrawFrame(Tr(Text::PhoneConnection), Tr(Text::NavSelectBack));
-    canvas_.Text(24, 58, "BLE:");
-    canvas_.TextFitted(64, 58, state == nullptr ? Tr(Text::Unknown) : state, 312);
-    if (passkey != nullptr) {
-        canvas_.TextCentered(80, Tr(Text::EnterCodeOnPhone));
-        canvas_.TextCentered(100, passkey, 2);
-    } else {
-        canvas_.TextFitted(24, 84, Tr(Text::PairNewPhoneHint), 352);
-        canvas_.TextFitted(24, 108, Tr(Text::PairingWindow), 352);
-    }
-    const char* kActions[] = {
-        Tr(Text::PairNewPhone), Tr(Text::FetchTestDocument), Tr(Text::ForgetTrustedPhone), Tr(Text::ConnectionSettings)};
-    for (size_t i = 0; i < std::size(kActions); ++i) {
-        const int y = 140 + static_cast<int>(i) * 26;
-        const bool focused = i == selected;
-        note4::ui::DrawFocusRail(canvas_, {20, y, 360, 24}, focused);
-        canvas_.UiText(32, y + 3, kActions[i], 336, note4::ui::FocusTextFace(focused));
-    }
-    DrawFittedText(canvas_, 24, 248, status == nullptr ? "" : status, 352);
-    return full_refresh ? RefreshFull()
-                        : RefreshAuto();
-}
-
 esp_err_t UiEngine::ShowSceneInfo(const char* title, const char* mode,
                                        const char* format, size_t bytes,
                                        int64_t elapsed_ms, esp_err_t result,

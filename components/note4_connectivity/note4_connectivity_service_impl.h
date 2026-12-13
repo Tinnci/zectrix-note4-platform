@@ -21,6 +21,7 @@
 #include "sdkconfig.h"
 
 #include "note4_alert_sync.h"
+#include "note4_bitmap_rle.h"
 #include "note4_ble_link.h"
 #include "note4_connectivity_settings.h"
 #include "note4_companion_identity.h"
@@ -230,6 +231,7 @@ struct ConnectivityService::Impl : PhoneResourceSender, companion::SyncStore,
     std::atomic<bool> beacon_quiet_hours{false};
     std::atomic<bool> beacon_timer_active{false};
     std::atomic<uint32_t> button_sync_deadline_ms{0};
+    std::atomic<uint32_t> last_sync_ms{0};
     uint32_t clock_sample_session_id = 0;
 
     // Staging state for BLE kStream IMA-ADPCM audio clips (protected by resource_mutex).
@@ -254,6 +256,31 @@ struct ConnectivityService::Impl : PhoneResourceSender, companion::SyncStore,
         }
     } audio_stream;
     ConnectivityService::AudioCommand pending_audio_command{};
+
+    // Staging state for BLE kStream 400x300 1bpp PackBits RLE bitmap cards.
+    struct CardStreamStaging {
+        bool active = false;
+        uint32_t session_id = 0;
+        uint16_t stream_id = 0;
+        bool auto_focus = false;
+        uint32_t revision = 0;
+        uint32_t total_bytes = 0;
+        uint32_t received_bytes = 0;
+        uint32_t expected_crc32 = 0;
+        std::unique_ptr<uint8_t[]> buffer;
+        void Reset() {
+            active = false;
+            session_id = 0;
+            stream_id = 0;
+            auto_focus = false;
+            revision = 0;
+            total_bytes = 0;
+            received_bytes = 0;
+            expected_crc32 = 0;
+            buffer.reset();
+        }
+    } card_stream;
+    ConnectivityService::CardBitmapUpdate pending_card_bitmap{};
 
     ~Impl() override {
         companion::SecureZero(hub_psk.data(), hub_psk.size());
@@ -324,6 +351,7 @@ struct ConnectivityService::Impl : PhoneResourceSender, companion::SyncStore,
     void SetSessionPeerAuthorized(uint32_t session_id) {
         peer_authorized_session_id.store(session_id, std::memory_order_release);
         peer_authorized.store(true, std::memory_order_release);
+        last_sync_ms.store(MonotonicMilliseconds() | 1U, std::memory_order_release);
     }
 
     void ResetSessionPeerAuthorizedIfNeeded(uint32_t session_id) {
@@ -1374,6 +1402,151 @@ struct ConnectivityService::Impl : PhoneResourceSender, companion::SyncStore,
             send_ack(stream_id, status, received);
             return true;
         }
+        auto send_card_ack = [&](uint16_t stream_id, uint8_t status, uint32_t received) {
+            uint8_t ack[7]{};
+            ack[0] = static_cast<uint8_t>(stream_id & 0xffU);
+            ack[1] = static_cast<uint8_t>((stream_id >> 8U) & 0xffU);
+            ack[2] = status;
+            ack[3] = static_cast<uint8_t>(received & 0xffU);
+            ack[4] = static_cast<uint8_t>((received >> 8U) & 0xffU);
+            ack[5] = static_cast<uint8_t>((received >> 16U) & 0xffU);
+            ack[6] = static_cast<uint8_t>((received >> 24U) & 0xffU);
+            SendSimpleReply(session_id, companion::MessageClass::kStream,
+                            companion::kStreamCardAckMessageType,
+                            frame.header.request_id, frame.header.sequence, ack, sizeof(ack));
+        };
+        if (frame.header.message_type == companion::kStreamCardBeginMessageType) {
+            if (frame.payload_size != 22 || frame.payload[0] != 1) return false;
+            const uint8_t codec = frame.payload[1];
+            const uint8_t flags = frame.payload[2];
+            const uint16_t stream_id = read16(frame.payload + 4);
+            const uint16_t width = read16(frame.payload + 6);
+            const uint16_t height = read16(frame.payload + 8);
+            const uint32_t revision = read32(frame.payload + 10);
+            const uint32_t total_bytes = read32(frame.payload + 14);
+            const uint32_t crc = read32(frame.payload + 18);
+            if ((flags & companion::kCardStreamFlagClear) != 0U) {
+                SemaphoreGuard guard(resource_mutex);
+                card_stream.Reset();
+                pending_card_bitmap = {};
+                pending_card_bitmap.valid = true;
+                pending_card_bitmap.clear = true;
+                pending_card_bitmap.revision = revision;
+                last_sync_ms.store(MonotonicMilliseconds() | 1U, std::memory_order_release);
+                send_card_ack(stream_id, 0, 0);
+                NOTE4_LOGI(kTag, "card_bitmap_cleared", "rev=%lu",
+                           static_cast<unsigned long>(revision));
+                return true;
+            }
+            if (codec != companion::kCardStreamCodecPackBits1Bpp ||
+                width != companion::kCardBitmapWidth ||
+                height != companion::kCardBitmapHeight ||
+                total_bytes == 0 || total_bytes > companion::kMaxCardStreamBytes) {
+                send_card_ack(stream_id, 3, 0);
+                return true;
+            }
+            std::unique_ptr<uint8_t[]> buf(new (std::nothrow) uint8_t[total_bytes]);
+            if (!buf) {
+                send_card_ack(stream_id, 2, 0);
+                return true;
+            }
+            SemaphoreGuard guard(resource_mutex);
+            card_stream.Reset();
+            card_stream.active = true;
+            card_stream.session_id = session_id;
+            card_stream.stream_id = stream_id;
+            card_stream.auto_focus = (flags & companion::kCardStreamFlagAutoFocus) != 0U;
+            card_stream.revision = revision;
+            card_stream.total_bytes = total_bytes;
+            card_stream.received_bytes = 0;
+            card_stream.expected_crc32 = crc;
+            card_stream.buffer = std::move(buf);
+            send_card_ack(stream_id, 0, 0);
+            return true;
+        }
+        if (frame.header.message_type == companion::kStreamCardChunkMessageType) {
+            if (frame.payload_size <= 6) return false;
+            const uint16_t stream_id = read16(frame.payload);
+            const uint32_t offset = read32(frame.payload + 2);
+            const std::size_t chunk_len = frame.payload_size - 6;
+            uint8_t status = 0;
+            uint32_t received = 0;
+            {
+                SemaphoreGuard guard(resource_mutex);
+                if (!card_stream.active || card_stream.session_id != session_id ||
+                    card_stream.stream_id != stream_id || !card_stream.buffer) {
+                    status = 5;
+                } else if (offset != card_stream.received_bytes ||
+                           chunk_len > card_stream.total_bytes - card_stream.received_bytes) {
+                    status = 6;
+                    received = card_stream.received_bytes;
+                } else {
+                    std::memcpy(card_stream.buffer.get() + offset,
+                                frame.payload + 6, chunk_len);
+                    card_stream.received_bytes += static_cast<uint32_t>(chunk_len);
+                    received = card_stream.received_bytes;
+                }
+            }
+            if ((frame.header.flags & companion::kAckRequested) != 0 || status != 0) {
+                send_card_ack(stream_id, status, received);
+            }
+            return true;
+        }
+        if (frame.header.message_type == companion::kStreamCardEndMessageType) {
+            if (frame.payload_size != 6) return false;
+            const uint16_t stream_id = read16(frame.payload);
+            const uint32_t end_crc = read32(frame.payload + 2);
+            uint8_t status = 0;
+            uint32_t received = 0;
+            {
+                SemaphoreGuard guard(resource_mutex);
+                if (!card_stream.active || card_stream.session_id != session_id ||
+                    card_stream.stream_id != stream_id || !card_stream.buffer) {
+                    status = 5;
+                } else {
+                    received = card_stream.received_bytes;
+                    const uint32_t computed_crc =
+                        companion::Crc32(card_stream.buffer.get(), received);
+                    if (received != card_stream.total_bytes ||
+                        computed_crc != card_stream.expected_crc32 ||
+                        computed_crc != end_crc) {
+                        status = 4;
+                        card_stream.Reset();
+                    } else {
+                        std::unique_ptr<uint8_t[]> decoded(
+                            new (std::nothrow) uint8_t[companion::kCardBitmapBytes]);
+                        std::size_t out_size = 0;
+                        if (!decoded) {
+                            status = 2;
+                        } else if (!companion::DecodePackBitsRle(
+                                       card_stream.buffer.get(), received,
+                                       decoded.get(), companion::kCardBitmapBytes,
+                                       &out_size) ||
+                                   out_size != companion::kCardBitmapBytes) {
+                            status = 4;
+                        } else {
+                            pending_card_bitmap = {};
+                            pending_card_bitmap.valid = true;
+                            pending_card_bitmap.clear = false;
+                            pending_card_bitmap.auto_focus = card_stream.auto_focus;
+                            pending_card_bitmap.revision = card_stream.revision;
+                            pending_card_bitmap.pixels_1bpp = std::move(decoded);
+                            pending_card_bitmap.size = out_size;
+                            last_sync_ms.store(MonotonicMilliseconds() | 1U,
+                                               std::memory_order_release);
+                            NOTE4_LOGI(kTag, "card_bitmap_received",
+                                       "rev=%lu rle=%lu bytes=%u",
+                                       static_cast<unsigned long>(card_stream.revision),
+                                       static_cast<unsigned long>(received),
+                                       static_cast<unsigned>(out_size));
+                        }
+                        card_stream.Reset();
+                    }
+                }
+            }
+            send_card_ack(stream_id, status, received);
+            return true;
+        }
         return false;
     }
 
@@ -1386,6 +1559,7 @@ struct ConnectivityService::Impl : PhoneResourceSender, companion::SyncStore,
             }
         });
         if (consumed) {
+            last_sync_ms.store(MonotonicMilliseconds() | 1U, std::memory_order_release);
             RefreshBeaconStateLocked(false);
         }
         return consumed;

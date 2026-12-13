@@ -185,6 +185,10 @@ public:
     // Owner-only fault recovery releases the broken app before allocating Home.
     // A failing Home enters Failsafe; calling again there explicitly retries Home.
     Status Recover(Status reason);
+    // Owner-only hooks for Global OverlayHost: redraw paused foreground after an
+    // overlay closes, or return cleanly to the root launcher without exiting apps via back.
+    Status RequestForegroundRender(RenderIntent intent = RenderIntent::Fast);
+    Status RequestHome();
     Status Stop();
 
     LifecycleState state() const { return state_; }

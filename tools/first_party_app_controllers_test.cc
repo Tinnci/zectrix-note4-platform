@@ -424,7 +424,7 @@ int main() {
     assert(MapNavigation({Button::Ok, Action::Click}) == Navigation::Confirm);
     assert(MapNavigation({Button::Up, Action::Click}) == Navigation::Previous);
     assert(MapNavigation({Button::Down, Action::Click}) == Navigation::Next);
-    assert(MapNavigation({Button::Up, Action::LongPress}) == Navigation::None);
+    assert(MapNavigation({Button::Up, Action::LongPress}) == Navigation::QuickPanel);
     assert(MapNavigation({static_cast<Button>(99), Action::Click}) == Navigation::None);
     assert(MapNavigation({Button::Down, static_cast<Action>(99)}) == Navigation::None);
     assert(!ClockDisplayChanged({2026, 8, 12, 10, 30},

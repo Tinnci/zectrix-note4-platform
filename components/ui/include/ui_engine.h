@@ -22,6 +22,7 @@ namespace note4::app { class MicroAppController; }
 namespace note4::app { class UtilityController; }
 namespace note4::app { class SettingsController; }
 namespace note4::app { class LauncherController; struct ReadingOverview; }
+namespace note4::app { class QuickInspectorController; struct QuickInspectorSnapshot; }
 namespace note4::app { struct SleepCoverSnapshot; struct SleepCoverImage; enum class SleepCoverStyle : uint8_t; }
 namespace note4::connectivity { struct BookTransferSnapshot; }
 namespace note4::host { struct Snapshot; }
@@ -103,6 +104,9 @@ public:
                               bool preference_saved = true, const note4::app::SleepCoverImage* picture = nullptr);
     esp_err_t ShowStickerCarousel(const note4::app::SleepCoverSnapshot& snapshot,
                                   bool full_refresh = false);
+    esp_err_t ShowQuickInspector(const note4::app::QuickInspectorController& controller,
+                                 const note4::app::QuickInspectorSnapshot& snapshot,
+                                 bool full_refresh = false);
 
     Canvas& canvas() { return canvas_; }
     auto InspectViews() const { return viewports_.Inspect(); }

@@ -247,6 +247,26 @@ Status ApplicationRuntime::Recover(Status reason) {
     return EnterLauncherFallback(reason);
 }
 
+Status ApplicationRuntime::RequestForegroundRender(RenderIntent intent) {
+    if (callback_active_ || state_ != LifecycleState::Active || !foreground_) {
+        return Status::InvalidState;
+    }
+    renders_.Submit({generation_, {0, 0, 400, 300}, intent});
+    return ProcessRender();
+}
+
+Status ApplicationRuntime::RequestHome() {
+    if (callback_active_ || state_ != LifecycleState::Active) {
+        return Status::InvalidState;
+    }
+    if (foreground_id_ == launcher_id_) {
+        return RequestForegroundRender(RenderIntent::Quality);
+    }
+    const Status switched = SwitchTo(launcher_id_, false);
+    if (!IsOk(switched)) return switched;
+    return ProcessRender();
+}
+
 Status ApplicationRuntime::Stop() {
     if (callback_active_) return Status::InvalidState;
     if (state_ == LifecycleState::Stopped) return Status::Ok;

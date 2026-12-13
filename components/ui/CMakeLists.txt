@@ -2,9 +2,10 @@ include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/note4_features.cmake")
 set(COMPONENT_KCONFIG_PROJBUILD "${CMAKE_CURRENT_LIST_DIR}/../../cmake/Kconfig.empty")
 set(sources "canvas.cc" "ui_engine.cc" "view_port.cc"
     "status_bar.cc" "sleep_ui.cc" "unicode_text.cc"
-    "launcher_ui.cc")
+    "launcher_ui.cc" "ui_widgets.cc" "quick_inspector_ui.cc"
+    "connectivity_ui.cc")
 set(requires note4_display note4_power note4_self_test note4_system
-    note4_time note4_app note4_text)
+    note4_time note4_app note4_text note4_log)
 if(CONFIG_NOTE4_ENABLE_UTILITIES)
     list(APPEND sources "utilities_ui.cc")
 endif()

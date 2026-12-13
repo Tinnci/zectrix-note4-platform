@@ -46,6 +46,16 @@ constexpr uint16_t kStreamAudioAckMessageType = 4;
 constexpr uint8_t kAudioStreamCodecImaAdpcm8k = 1;
 constexpr std::size_t kMaxAudioStreamBytes = 32768;
 
+// Bulk BLE server-rendered 1bpp bitmap card stream types (MessageClass::kStream = 3).
+constexpr uint16_t kStreamCardBeginMessageType = 11;
+constexpr uint16_t kStreamCardChunkMessageType = 12;
+constexpr uint16_t kStreamCardEndMessageType = 13;
+constexpr uint16_t kStreamCardAckMessageType = 14;
+constexpr uint8_t kCardStreamCodecPackBits1Bpp = 1;
+constexpr uint8_t kCardStreamFlagAutoFocus = 1U << 0;
+constexpr uint8_t kCardStreamFlagClear = 1U << 1;
+constexpr std::size_t kMaxCardStreamBytes = 16384;
+
 struct ClockSample {
     int64_t unix_milliseconds = 0;
     int32_t utc_offset_seconds = 0;

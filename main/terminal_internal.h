@@ -1,12 +1,14 @@
 #pragma once
 
 #include <array>
+#include <memory>
 #include <new>
 
 #include "sdkconfig.h"
 #include "note4/note4_sdk.h"
 #include "note4_application_catalog.h"
 #include "note4_launcher_controller.h"
+#include "note4_quick_inspector.h"
 #include "note4_reading_overview.h"
 #include "ui_engine.h"
 #include "note4_platform.h"
@@ -107,8 +109,13 @@ private:
     esp_err_t PresentSleepCover(const app::SleepCoverSnapshot& snapshot, app::SleepCoverStyle style,
                                bool preview = false, bool preference_saved = true);
     uint8_t ActiveCarouselCard() const;
+    uint8_t CarouselCardCount() const;
+    bool HasCustomCard() const;
     void SetActiveCarouselCard(uint8_t card);
     void ShiftCarouselCard(int delta);
+    bool PollCardBitmap();
+    void PopulateQuickInspectorSnapshot(app::QuickInspectorSnapshot* snap);
+    void SetQuickToast(const char* text);
     uint32_t DismissedAlertRevision() const;
     void DismissAlert(uint32_t revision);
     void ApplyAlertAutoFocus(bool active, bool should_auto_focus, uint32_t revision);
@@ -171,6 +178,15 @@ private:
     sdk::ApplicationId launcher_open_target_{};
     sdk::ApplicationId launcher_failed_target_{};
     bool launcher_back_requested_ = false;
+    bool launcher_open_deck_requested_ = false;
+    app::QuickInspectorController quick_inspector_{};
+    app::QuickInspectorSnapshot quick_inspector_snapshot_{};
+    std::array<char, 48> quick_inspector_toast_{};
+    int64_t quick_inspector_toast_until_us_ = 0;
+    uint64_t quick_inspector_last_log_seq_ = 0;
+    int64_t quick_inspector_next_poll_us_ = 0;
+    std::unique_ptr<uint8_t[]> custom_card_1bpp_;
+    uint32_t custom_card_revision_ = 0;
 #if CONFIG_NOTE4_ENABLE_UTILITIES
     app::UtilitySession utilities_;
 #endif

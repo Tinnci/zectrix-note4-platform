@@ -15,25 +15,27 @@ bool TerminalApp::ComposeApplications() {
     using Icon = app::ApplicationIcon;
     using Text = i18n::Text;
     if (!AddApplication("launcher", "Launcher", CreateLauncher)) return false;
+    // Top 6 high-utility fridge/tile apps live directly on Page 1 of the 2x3 App Deck.
+    if (!AddApplication("clock", "CLOCK", CreateClock, {Icon::Clock, true, Text::ClockBoard})) return false;
+#if CONFIG_NOTE4_ENABLE_CONNECTIVITY
+    if (connectivity_ &&
+        !AddApplication("connectivity", "CONNECTIVITY", CreateConnectivity, {Icon::Sync, true, Text::SyncAndLogs})) return false;
+#endif
 #if CONFIG_NOTE4_ENABLE_READER
     if (storage_ && !AddApplication("reader", "BOOK READER", CreateReader, {Icon::Book, true, Text::BookReader})) return false;
 #endif
-#if CONFIG_NOTE4_ENABLE_BOOK_TRANSFER
-    if (connectivity_ && storage_ &&
-        !AddApplication("book-transfer", "SEND BOOKS", CreateBookTransfer, {Icon::Transfer, true, Text::SendBooks})) return false;
+#if CONFIG_NOTE4_ENABLE_UTILITIES
+    if (!AddApplication("utilities", "POCKET TOOLS", CreateUtilities, {Icon::App, true, Text::KitchenTools})) return false;
 #endif
 #if CONFIG_NOTE4_ENABLE_RUNTIME
     if (storage_ && !AddApplication("apps", "APPS", CreateMicroApps, {Icon::App, true, Text::Apps})) return false;
 #endif
-#if CONFIG_NOTE4_ENABLE_UTILITIES
-    if (!AddApplication("utilities", "POCKET TOOLS", CreateUtilities, {Icon::App, true, Text::PocketTools})) return false;
-#endif
-    if (!AddApplication("clock", "CLOCK", CreateClock, {Icon::Clock, true, Text::Clock}) ||
-        !AddApplication("sleep-cover", "SLEEP COVER", CreateSleepCover, {Icon::Sleep, true, Text::SleepCover}) ||
-        !AddApplication("settings", "SETTINGS", CreateSettings, {Icon::Settings, true, Text::Settings})) return false;
-#if CONFIG_NOTE4_ENABLE_CONNECTIVITY
-    if (connectivity_ &&
-        !AddApplication("connectivity", "CONNECTIVITY", CreateConnectivity, {Icon::App, false, Text::Connectivity})) return false;
+    if (!AddApplication("settings", "SETTINGS", CreateSettings, {Icon::Settings, true, Text::Settings})) return false;
+    // Secondary / setup / diagnostic tools live cleanly inside the Tools submenu.
+    if (!AddApplication("sleep-cover", "SLEEP COVER", CreateSleepCover, {Icon::Sleep, false, Text::SleepCover})) return false;
+#if CONFIG_NOTE4_ENABLE_BOOK_TRANSFER
+    if (connectivity_ && storage_ &&
+        !AddApplication("book-transfer", "SEND BOOKS", CreateBookTransfer, {Icon::Transfer, false, Text::SendBooks})) return false;
 #endif
 #if CONFIG_NOTE4_ENABLE_USB_HOST
     if (usb_host_ && storage_ &&

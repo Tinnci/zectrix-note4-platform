@@ -27,6 +27,12 @@ bool ConnectivityService::ReadSnapshot(ConnectivitySnapshot* output, bool wait) 
     snapshot.bonded = ble.bonded;
     snapshot.notifications_enabled = ble.notifications_enabled;
     snapshot.ble_data_active = ble.data_active;
+    snapshot.ble_mtu = ble.mtu;
+    const uint32_t last_sync = impl_->last_sync_ms.load(std::memory_order_acquire);
+    if (last_sync != 0) {
+        snapshot.has_last_sync = true;
+        snapshot.last_sync_age_s = (Impl::MonotonicMilliseconds() - last_sync) / 1000U;
+    }
     snapshot.hub_psk_provisioned = impl_->hub_psk_valid.load(std::memory_order_acquire);
     snapshot.protocol_negotiated_local =
         ble.state == BleState::kTransportReady &&
@@ -160,6 +166,19 @@ bool ConnectivityService::TakeAudioCommand(AudioCommand* command) {
     }
     *command = std::move(impl_->pending_audio_command);
     impl_->pending_audio_command = {};
+    return true;
+}
+
+bool ConnectivityService::TakeCardBitmap(CardBitmapUpdate* update) {
+    if (impl_ == nullptr || update == nullptr || impl_->resource_mutex == nullptr) {
+        return false;
+    }
+    SemaphoreGuard guard(impl_->resource_mutex);
+    if (!impl_->pending_card_bitmap.valid) {
+        return false;
+    }
+    *update = std::move(impl_->pending_card_bitmap);
+    impl_->pending_card_bitmap = {};
     return true;
 }
 

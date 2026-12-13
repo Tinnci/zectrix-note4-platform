@@ -106,6 +106,19 @@ STREAM_AUDIO_ACK_MESSAGE_TYPE = 4
 AUDIO_STREAM_CODEC_IMA_ADPCM_8K = 1
 MAX_AUDIO_STREAM_BYTES = 32768
 
+# Server-rendered 400x300 1bpp bitmap card BLE stream constants
+STREAM_CARD_BEGIN_MESSAGE_TYPE = 11
+STREAM_CARD_CHUNK_MESSAGE_TYPE = 12
+STREAM_CARD_END_MESSAGE_TYPE = 13
+STREAM_CARD_ACK_MESSAGE_TYPE = 14
+CARD_STREAM_CODEC_PACKBITS_1BPP = 1
+CARD_STREAM_FLAG_AUTO_FOCUS = 1 << 0
+CARD_STREAM_FLAG_CLEAR = 1 << 1
+CARD_BITMAP_WIDTH = 400
+CARD_BITMAP_HEIGHT = 300
+CARD_BITMAP_BYTES = (CARD_BITMAP_WIDTH // 8) * CARD_BITMAP_HEIGHT
+MAX_CARD_STREAM_BYTES = 16384
+
 CHIME_GENTLE_BELL = 1
 CHIME_RAIN_DROP = 2
 CHIME_TIMER_DONE = 3
@@ -1893,3 +1906,152 @@ def decode_ima_adpcm_8k_to_16k(adpcm: bytes) -> list[int]:
             out.append(predictor)
             prev = predictor
     return out
+
+
+# ---------------------------------------------------------------------------
+# PackBits RLE 1bpp Bitmap Card Codec & BLE Stream Framing (matching note4_bitmap_rle.h)
+# ---------------------------------------------------------------------------
+def encode_packbits_rle(data: bytes) -> bytes:
+    """PackBits RLE encoder matching note4_bitmap_rle.h byte-for-byte."""
+    out = bytearray()
+    n = len(data)
+    i = 0
+    while i < n:
+        run = 1
+        while i + run < n and run < 128 and data[i + run] == data[i]:
+            run += 1
+        if run >= 3:
+            out.append((257 - run) & 0xFF)
+            out.append(data[i])
+            i += run
+            continue
+        lit_start = i
+        lit_len = 0
+        while i < n and lit_len < 128:
+            if i + 2 < n and data[i] == data[i + 1] == data[i + 2]:
+                break
+            i += 1
+            lit_len += 1
+        if lit_len == 0:
+            lit_len = 1
+            i += 1
+        out.append(lit_len - 1)
+        out.extend(data[lit_start : lit_start + lit_len])
+    return bytes(out)
+
+
+def decode_packbits_rle(data: bytes, *, max_out: int = CARD_BITMAP_BYTES) -> bytes:
+    """PackBits RLE decoder matching note4_bitmap_rle.h byte-for-byte."""
+    out = bytearray()
+    i = 0
+    n = len(data)
+    while i < n:
+        hdr = data[i]
+        i += 1
+        if hdr < 128:
+            count = hdr + 1
+            if i + count > n or len(out) + count > max_out:
+                raise ProtocolError("PackBits literal overflow")
+            out.extend(data[i : i + count])
+            i += count
+        elif hdr > 128:
+            count = 257 - hdr
+            if i >= n or len(out) + count > max_out:
+                raise ProtocolError("PackBits run overflow")
+            out.extend(bytes([data[i]]) * count)
+            i += 1
+    return bytes(out)
+
+
+def build_card_stream_begin_frame(
+    *,
+    stream_id: int,
+    revision: int,
+    total_bytes: int,
+    crc32: int,
+    auto_focus: bool = True,
+    clear: bool = False,
+    width: int = CARD_BITMAP_WIDTH,
+    height: int = CARD_BITMAP_HEIGHT,
+    request_id: int = 1,
+    sequence: int = 2,
+) -> bytes:
+    flags = 0
+    if auto_focus:
+        flags |= CARD_STREAM_FLAG_AUTO_FOCUS
+    if clear:
+        flags |= CARD_STREAM_FLAG_CLEAR
+    payload = struct.pack(
+        "<BBBBHHHIII",
+        1,
+        CARD_STREAM_CODEC_PACKBITS_1BPP,
+        flags,
+        0,
+        stream_id & 0xFFFF,
+        width & 0xFFFF,
+        height & 0xFFFF,
+        revision & 0xFFFFFFFF,
+        total_bytes & 0xFFFFFFFF,
+        crc32 & 0xFFFFFFFF,
+    )
+    header = FrameHeader(
+        message_class=MessageClass.STREAM,
+        flags=int(FrameFlag.ACK_REQUESTED),
+        message_type=STREAM_CARD_BEGIN_MESSAGE_TYPE,
+        request_id=request_id,
+        sequence=sequence,
+    )
+    return encode_frame(header, payload)
+
+
+def build_card_stream_chunk_frame(
+    *,
+    stream_id: int,
+    offset: int,
+    chunk: bytes,
+    request_ack: bool = False,
+    request_id: int = 1,
+    sequence: int = 3,
+) -> bytes:
+    payload = struct.pack("<HI", stream_id & 0xFFFF, offset) + chunk
+    header = FrameHeader(
+        message_class=MessageClass.STREAM,
+        flags=int(FrameFlag.ACK_REQUESTED) if request_ack else int(FrameFlag.NONE),
+        message_type=STREAM_CARD_CHUNK_MESSAGE_TYPE,
+        request_id=request_id,
+        sequence=sequence,
+    )
+    return encode_frame(header, payload)
+
+
+def build_card_stream_end_frame(
+    *,
+    stream_id: int,
+    crc32: int,
+    request_id: int = 1,
+    sequence: int = 4,
+) -> bytes:
+    payload = struct.pack("<HI", stream_id & 0xFFFF, crc32 & 0xFFFFFFFF)
+    header = FrameHeader(
+        message_class=MessageClass.STREAM,
+        flags=int(FrameFlag.ACK_REQUESTED),
+        message_type=STREAM_CARD_END_MESSAGE_TYPE,
+        request_id=request_id,
+        sequence=sequence,
+    )
+    return encode_frame(header, payload)
+
+
+def parse_card_stream_ack(frame: Frame, expected_stream_id: int) -> AudioStreamAck:
+    h = frame.header
+    if (
+        h.message_class != MessageClass.STREAM
+        or h.message_type != STREAM_CARD_ACK_MESSAGE_TYPE
+        or h.flags != int(FrameFlag.RESPONSE)
+        or len(frame.payload) != 7
+    ):
+        raise ProtocolError("unexpected card stream ack frame")
+    stream_id, status, received = struct.unpack("<HBI", frame.payload)
+    if stream_id != (expected_stream_id & 0xFFFF):
+        raise ProtocolError(f"card stream ack id mismatch: {stream_id} != {expected_stream_id}")
+    return AudioStreamAck(stream_id=stream_id, status=status, received_bytes=received)

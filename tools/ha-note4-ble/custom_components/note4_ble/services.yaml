@@ -196,3 +196,41 @@ set_audio_mute:
       required: true
       selector:
         boolean:
+
+push_card_image:
+  name: Push Server-Rendered 400x300 Bitmap Card (Card 4)
+  description: Render a 24h home climate sparkline card from live HA sensors or Atkinson-dither a PNG/JPEG/BMP image into 400x300 1bpp PackBits RLE (~2-4 KB) and stream it over BLE to Note4 Card 4.
+  fields:
+    mode:
+      name: Card Mode
+      description: "'climate_24h' auto-renders live HA indoor/outdoor sensors + temperature sparkline; 'image' converts image_path to 400x300 1bpp."
+      default: "climate_24h"
+      selector:
+        select:
+          options:
+            - "climate_24h"
+            - "image"
+    image_path:
+      name: Image Path (for mode=image)
+      description: Local path inside Home Assistant (e.g. /config/www/dashboard.png).
+      default: ""
+      selector:
+        text:
+    title:
+      name: Card Title Override
+      description: Optional ASCII header title for climate_24h mode.
+      default: ""
+      selector:
+        text:
+    auto_focus:
+      name: Auto-Focus Card 4
+      description: Automatically switch Note4 to Card 4 when the bitmap arrives.
+      default: true
+      selector:
+        boolean:
+    clear:
+      name: Clear Card 4
+      description: Remove Card 4 and return the carousel to 3 cards.
+      default: false
+      selector:
+        boolean:
