@@ -5,8 +5,10 @@
 
 namespace note4::time {
 
-enum class SyncSource : uint8_t { None, Rtc, HttpsDate, Companion, Manual };
+enum class SyncSource : uint8_t { None, Rtc, HttpsDate, Sntp, Companion, Manual };
 enum class SyncResult : uint8_t { None, Applied, Unchanged, Invalid, Stale, LowerPriority, ExcessiveStep, Failed };
+
+inline constexpr int32_t kDefaultUtcOffsetSeconds = 28800;
 
 struct TimeSample {
     int64_t unix_ms = 0;

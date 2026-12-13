@@ -367,6 +367,67 @@ void TestSourceArbitration(note4::storage::StorageService& storage) {
     assert(service->ApplySample(utc) == SyncResult::Applied && service->Now().value.year == 2099);
 }
 
+void TestSntpSync(note4::storage::StorageService& storage) {
+    // 1. Default UTC+8 fallback when NVS offset is absent and RTC lost power.
+    Reset();
+    Note4Board board;
+    board.rtc_voltage_low = true;
+    auto service = Attach(board);
+    assert(service->Initialize(storage) == ESP_FAIL);
+    assert(service->Now().source == ClockSource::Uptime);
+    assert(!service->Status().utc_offset_known);
+    assert(std::strcmp(SyncSourceName(SyncSource::Sntp), "sntp") == 0);
+
+    // Clear VL so RTC write succeeds, then apply SNTP timestamp (2024-02-29 04:00:00Z).
+    board.rtc_voltage_low = false;
+    assert(service->ApplySntpTime(1709179200000LL) == ESP_OK);
+    assert(service->Status().utc_offset_known);
+    assert(service->Status().utc_offset_seconds == kDefaultUtcOffsetSeconds);
+    assert(service->Status().rtc_persisted && !service->Status().persistence_pending);
+    assert(offset_saved && saved_offset == 28800);
+    assert(system_clock.tv_sec == 1709179200);
+    assert(service->Now().source == ClockSource::System);
+    assert(service->Now().value.year == 2024 && service->Now().value.month == 2 &&
+           service->Now().value.day == 29 && service->Now().value.hour == 12);
+    assert(service->Synchronization().source == SyncSource::Sntp);
+    assert(service->Synchronization().result == SyncResult::Applied);
+
+    // Authority order: HttpsDate is lower priority than Sntp, Companion is higher.
+    TimeSample https{1709179210000LL, monotonic_time, 0, SyncSource::HttpsDate, false};
+    assert(service->ApplySample(https) == SyncResult::LowerPriority);
+    TimeSample phone{1709179210000LL, monotonic_time, -18000, SyncSource::Companion, true};
+    assert(service->ApplySample(phone) == SyncResult::Applied);
+    assert(service->Status().utc_offset_seconds == -18000);
+    assert(saved_offset == -18000);
+
+    // 2. Preserves stored NVS offset (-18000 / UTC-5) after power loss.
+    const int32_t retained_offset = saved_offset;
+    Reset();
+    offset_saved = true;
+    saved_offset = retained_offset;
+    board = Note4Board{};
+    board.rtc_voltage_low = true;
+    service = Attach(board);
+    assert(service->Initialize(storage) == ESP_FAIL);
+    assert(service->Now().source == ClockSource::Uptime);
+    assert(service->Status().utc_offset_known && service->Status().utc_offset_seconds == -18000);
+
+    board.rtc_voltage_low = false;
+    assert(service->ApplySntpTime(1709179200000LL) == ESP_OK);
+    assert(service->Status().utc_offset_seconds == -18000);
+    assert(service->Status().rtc_persisted);
+    assert(service->Now().value.year == 2024 && service->Now().value.month == 2 &&
+           service->Now().value.day == 28 && service->Now().value.hour == 23);
+    assert(service->Synchronization().source == SyncSource::Sntp);
+
+    // 3. Invalid timestamps are rejected cleanly.
+    const uint32_t rejected_before = service->Synchronization().rejected;
+    assert(service->ApplySntpTime(0) == ESP_ERR_INVALID_ARG);
+    assert(service->Synchronization().rejected == rejected_before + 1);
+    assert(service->Synchronization().result == SyncResult::Invalid);
+    assert(service->ApplySntpTime(std::numeric_limits<int64_t>::min()) == ESP_ERR_INVALID_ARG);
+}
+
 void TestHttpDate() {
     int64_t ms = 0;
     const char* valid = "Thu, 29 Feb 2024 04:00:00 GMT";
@@ -389,6 +450,7 @@ int main() {
     TestRecoveryAndTimers(*storage);
     TestUnknownOffset(*storage);
     TestSourceArbitration(*storage);
+    TestSntpSync(*storage);
     TestHttpDate();
     delete storage;
 }

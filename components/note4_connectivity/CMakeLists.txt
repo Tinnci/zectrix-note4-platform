@@ -12,7 +12,7 @@ set(sources
 )
 set(private_requires note4_power)
 if(CONFIG_NOTE4_ENABLE_WIFI)
-    list(APPEND sources "note4_wifi_credentials.cc" "note4_wifi_esp_driver.cc")
+    list(APPEND sources "note4_wifi_credentials.cc" "note4_wifi_esp_driver.cc" "note4_sntp_sync.cc")
     list(APPEND private_requires esp_event esp_netif esp_wifi lwip)
 endif()
 if(CONFIG_NOTE4_ENABLE_WIFI_HTTP)

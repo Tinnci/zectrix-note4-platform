@@ -16,6 +16,7 @@
 #include "note4_boot_guard.h"
 #if CONFIG_NOTE4_ENABLE_CONNECTIVITY
 #include "note4_connectivity_service.h"
+#include "note4_sntp_sync.h"
 #endif
 
 namespace note4::terminal {
@@ -95,7 +96,12 @@ void TerminalApp::Run() {
         NOTE4_LOGI(kTag, "calendar_refresh_wake", "");
 #if CONFIG_NOTE4_ENABLE_CONNECTIVITY
         LoadEdgeConfiguration();
-        if (!RefreshEdgeOnWake()) {
+        if (RunRecoverySyncWindow(true)) {
+            if (connectivity_ &&
+                connectivity_->State() == connectivity::ConnectivityState::kStopped &&
+                connectivity_->Initialize() != connectivity::ConnectivityResult::kOk)
+                NOTE4_LOGW(kTag, "connectivity_interactive_start_failed", "");
+        } else if (!RefreshEdgeOnWake()) {
             if (connectivity_ && edge_configuration_valid_ && edge_settings_.bthome_enabled &&
                 !platform_.Health().Snapshot().recovery_boot && platform_.Health().Snapshot().storage_error == ESP_OK) {
                 auto telemetry = edge_settings_;
@@ -107,10 +113,13 @@ void TerminalApp::Run() {
                     connectivity_->BroadcastPower(power_->ReadSnapshot());
             }
             PowerOff();
+        } else {
+            // A physical key cancels the burst and returns to the normal UI.
+            if (connectivity_ &&
+                connectivity_->State() == connectivity::ConnectivityState::kStopped &&
+                connectivity_->Initialize() != connectivity::ConnectivityResult::kOk)
+                NOTE4_LOGW(kTag, "connectivity_interactive_start_failed", "");
         }
-        // A physical key cancels the burst and returns to the normal UI.
-        if (connectivity_ && connectivity_->Initialize() != connectivity::ConnectivityResult::kOk)
-            NOTE4_LOGW(kTag, "connectivity_interactive_start_failed", "");
 #else
         PowerOff();
 #endif
@@ -120,6 +129,12 @@ void TerminalApp::Run() {
     if (splash != ESP_OK)
         NOTE4_LOGW(kTag, "splash_failed", "error=%s next=home",
                    note4::log::Token(esp_err_to_name(splash)).c_str());
+#if CONFIG_NOTE4_ENABLE_CONNECTIVITY
+    if (!power_->IsScheduledWake()) {
+        RunRecoverySyncWindow(false);
+        UpdateSystemStatus();
+    }
+#endif
     if (Wait(1500, false) == ControlResult::kShutdown) PowerOff();
 
     RunApplicationShell();
@@ -418,6 +433,120 @@ ControlResult TerminalApp::Wait(uint32_t duration_ms, bool confirm_returns) {
     return ControlResult::kContinue;
 }
 
+#if CONFIG_NOTE4_ENABLE_CONNECTIVITY
+bool TerminalApp::RunRecoverySyncWindow(bool scheduled_wake) {
+    const auto health = platform_.Health().Snapshot();
+    if (health.recovery_boot || health.storage_error != ESP_OK ||
+        platform_.Boot().ReadBootStatus().confirmation_pending) {
+        return false;
+    }
+    uint32_t low_batt_rec = 0;
+    const bool low_batt_flag =
+        storage_->GetUInt32(connectivity::kLowBatteryRecoveryKey, &low_batt_rec) == ESP_OK &&
+        low_batt_rec == 1;
+    const auto is_clock_valid = [this]() {
+        return time_->Now().source != note4::time::ClockSource::Uptime &&
+               time_->Status().utc_offset_known;
+    };
+    const bool initial_clock_valid = is_clock_valid();
+    const auto power = power_->ReadSnapshot();
+    if (!connectivity::ShouldRunRecoverySync(power, initial_clock_valid, low_batt_flag)) {
+        return false;
+    }
+    NOTE4_LOGI(kTag, "recovery_sync_start", "clock_valid=%u low_batt_rec=%u scheduled=%u",
+               static_cast<unsigned>(initial_clock_valid),
+               static_cast<unsigned>(low_batt_flag),
+               static_cast<unsigned>(scheduled_wake));
+
+    bool cancelled = false;
+    const bool ble_was_running = connectivity_ != nullptr &&
+        connectivity_->State() != connectivity::ConnectivityState::kStopped;
+    bool ble_started_here = false;
+    if (connectivity_ != nullptr && !ble_was_running) {
+        if (connectivity_->Initialize() == connectivity::ConnectivityResult::kOk) {
+            ble_started_here = true;
+        } else {
+            NOTE4_LOGW(kTag, "recovery_ble_start_failed", "");
+        }
+    }
+
+    const int64_t start_us = time_->MonotonicMicroseconds();
+    const int64_t deadline_us = start_us +
+        static_cast<int64_t>(connectivity::kRecoveryBleWindowMs) * 1000LL;
+    int64_t valid_since_us = initial_clock_valid ? start_us : 0;
+
+    while (time_->MonotonicMicroseconds() < deadline_us) {
+        platform_.Poll();
+        if (is_clock_valid()) {
+            const int64_t now_us = time_->MonotonicMicroseconds();
+            if (valid_since_us == 0) {
+                valid_since_us = now_us;
+            }
+            if (now_us - valid_since_us >=
+                static_cast<int64_t>(connectivity::kRecoveryBlePostSyncGraceMs) * 1000LL) {
+                break;
+            }
+        }
+        sdk::InputEvent event;
+        if (input_->Wait(&event, pdMS_TO_TICKS(50))) {
+            cancelled = true;
+            NOTE4_LOGI(kTag, "recovery_sync_cancelled", "phase=ble");
+            break;
+        }
+    }
+
+#if CONFIG_NOTE4_ENABLE_WIFI
+    if (!cancelled && !is_clock_valid()) {
+        if (connectivity_ != nullptr &&
+            connectivity_->State() != connectivity::ConnectivityState::kStopped) {
+            connectivity_->Stop();
+        }
+        const auto cancel_check = [](void* ctx) -> bool {
+            auto* self = static_cast<TerminalApp*>(ctx);
+            sdk::InputEvent event;
+            return self->input_->Wait(&event, 0);
+        };
+        int64_t sntp_unix_ms = 0;
+        const auto sntp_result = connectivity::RunSntpSync(
+            storage_, &sntp_unix_ms, connectivity::kSntpSyncBudgetMs, cancel_check, this);
+        if (sntp_result == connectivity::SntpSyncResult::kCancelled) {
+            cancelled = true;
+            NOTE4_LOGI(kTag, "recovery_sync_cancelled", "phase=sntp");
+        } else if (sntp_result == connectivity::SntpSyncResult::kSynced) {
+            const auto applied = time_->ApplySntpTime(sntp_unix_ms);
+            NOTE4_LOGI(kTag, "recovery_sntp_applied", "result=%s offset=%ld",
+                       note4::log::Token(esp_err_to_name(applied)).c_str(),
+                       static_cast<long>(time_->Status().utc_offset_seconds));
+        } else {
+            NOTE4_LOGW(kTag, "recovery_sntp_failed", "result=%u",
+                       static_cast<unsigned>(sntp_result));
+        }
+        if (ble_was_running && (!scheduled_wake || cancelled) && connectivity_ != nullptr) {
+            if (connectivity_->Initialize() != connectivity::ConnectivityResult::kOk) {
+                NOTE4_LOGW(kTag, "recovery_ble_restart_failed", "");
+            }
+        }
+    }
+#endif
+
+    if (scheduled_wake && !cancelled && ble_started_here && connectivity_ != nullptr &&
+        connectivity_->State() != connectivity::ConnectivityState::kStopped) {
+        connectivity_->Stop();
+    }
+
+    if (low_batt_flag && is_clock_valid()) {
+        const auto cleared = storage_->SetUInt32(connectivity::kLowBatteryRecoveryKey, 0);
+        if (cleared != ESP_OK) {
+            NOTE4_LOGW(kTag, "low_batt_rec_clear_failed", "error=%s",
+                       note4::log::Token(esp_err_to_name(cleared)).c_str());
+        } else {
+            NOTE4_LOGI(kTag, "low_batt_rec_cleared", "");
+        }
+    }
+    return cancelled;
+}
+#endif
+
 [[noreturn]] void TerminalApp::PowerOff() {
     platform_.StopMaintenance();
     // Capture committed sync values before stopping their connectivity owner.
@@ -448,6 +577,16 @@ ControlResult TerminalApp::Wait(uint32_t duration_ms, bool confirm_returns) {
     // not the earlier cover snapshot, so slow full refreshes do not accumulate.
     const bool battery_low = sleep_snapshot.power.battery_valid &&
         !sleep_snapshot.power.external_power_present && sleep_snapshot.power.battery_percent <= 5;
+    if (battery_low && storage_) {
+        const auto saved = storage_->SetUInt32("low_batt_rec", 1);
+        if (saved != ESP_OK) {
+            NOTE4_LOGW(kTag, "low_batt_rec_save_failed", "error=%s",
+                       note4::log::Token(esp_err_to_name(saved)).c_str());
+        } else {
+            NOTE4_LOGI(kTag, "low_batt_rec_saved", "battery=%u",
+                       static_cast<unsigned>(sleep_snapshot.power.battery_percent));
+        }
+    }
     auto wake_after_us = battery_low ? 0 : app::SleepRefreshDelayUs(sleep_cover_style_, time_->Now());
 #if CONFIG_NOTE4_ENABLE_CONNECTIVITY
     if (!battery_low) wake_after_us = NextWakeDelay();
