@@ -47,6 +47,9 @@ uv run --no-project "$root_dir/tools/generate-reader-fixtures.py" "$work_dir/fix
   "$root_dir/components/ui/canvas.cc" \
   "$root_dir/tools/font_trace.cc" \
   "$root_dir/components/ui/ui_engine.cc" \
+  "$root_dir/components/ui/ui_widgets.cc" \
+  "$root_dir/components/ui/quick_inspector_ui.cc" \
+  "$root_dir/components/ui/connectivity_ui.cc" \
   "$root_dir/components/ui/launcher_ui.cc" \
   "$root_dir/components/ui/view_port.cc" \
   "$root_dir/components/ui/status_bar.cc" \
@@ -58,11 +61,13 @@ uv run --no-project "$root_dir/tools/generate-reader-fixtures.py" "$work_dir/fix
   "$root_dir/components/ui/unicode_text.cc" \
   "$root_dir/components/ui/sleep_ui.cc" \
   "$root_dir/components/ui/utilities_ui.cc" \
+  "$root_dir/components/note4_log/note4_log.cc" \
   "$root_dir/components/note4_app/note4_scene_manager.cc" \
   "$root_dir/components/note4_app/note4_app_contract.cc" \
   "$root_dir/components/note4_app/note4_application_runtime.cc" \
   "$root_dir/components/note4_app/note4_sdk_status.cc" \
   "$root_dir/components/note4_app/note4_launcher_controller.cc" \
+  "$root_dir/components/note4_app/note4_quick_inspector.cc" \
   "$root_dir/components/note4_app/note4_first_party_app_controllers.cc" \
   "$root_dir/components/note4_app/note4_locale.cc" \
   "$root_dir/components/note4_app/note4_reader_controller.cc" \

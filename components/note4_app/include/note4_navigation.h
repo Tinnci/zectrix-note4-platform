@@ -6,13 +6,14 @@
 
 namespace note4::app {
 
-enum class Navigation : uint8_t { None, Previous, Next, Confirm, Back, Shutdown };
+enum class Navigation : uint8_t { None, Previous, Next, Confirm, Back, Shutdown, QuickPanel };
 
 // Keep product gestures independent of GPIO sampling and individual scenes.
 constexpr Navigation MapNavigation(const sdk::InputEvent& input) {
     if (input.action == sdk::InputAction::LongPress) {
         if (input.button == sdk::Button::Down) return Navigation::Shutdown;
         if (input.button == sdk::Button::Ok) return Navigation::Back;
+        if (input.button == sdk::Button::Up) return Navigation::QuickPanel;
         return Navigation::None;
     }
     if (input.action != sdk::InputAction::Click) return Navigation::None;

@@ -191,13 +191,16 @@ void DrawRoundedPill(Canvas& canvas, int x, int y, int w, int h, bool filled, bo
     }
 }
 
-void DrawCarouselDots(Canvas& canvas, uint8_t active_card) {
+void DrawCarouselDots(Canvas& canvas, uint8_t active_card, uint8_t card_count = SleepCoverSnapshot::kCarouselCardCount) {
+    const uint8_t count = card_count >= 1 && card_count <= SleepCoverSnapshot::kMaxCarouselCardCount
+        ? card_count : SleepCoverSnapshot::kCarouselCardCount;
     const int cx = canvas.width() / 2;
     const int cy = canvas.height() - 18;
-    const uint8_t active = active_card < SleepCoverSnapshot::kCarouselCardCount ? active_card : 0;
-    for (uint8_t i = 0; i < SleepCoverSnapshot::kCarouselCardCount; ++i) {
-        const int dot_x = cx + (static_cast<int>(i) - 1) * 18;
-        DrawCircle(canvas, dot_x, cy, 4, i == active, true);
+    const uint8_t active = active_card < count ? active_card : 0;
+    const int span = static_cast<int>(count - 1) * 18;
+    const int start_x = cx - span / 2;
+    for (uint8_t i = 0; i < count; ++i) {
+        DrawCircle(canvas, start_x + static_cast<int>(i) * 18, cy, 4, i == active, true);
     }
 }
 
@@ -574,7 +577,7 @@ void DrawStickerCardClockLandscape(Canvas& canvas, const SleepCoverSnapshot& sna
     }
 
     // Quiet bottom strip: carousel dots left-center, indoor temp + battery right.
-    DrawCarouselDots(canvas, 0);
+    DrawCarouselDots(canvas, 0, snapshot.CarouselCount());
     DrawTelemetryWhisper(canvas, snapshot, 382, 266);
 }
 
@@ -599,7 +602,7 @@ void DrawStickerCardClock(Canvas& canvas, const SleepCoverSnapshot& snapshot, co
         canvas.Line(cx - 24, 254, cx + 24, 254);
     }
     DrawNextReminderLine(canvas, snapshot, cx, 270, max_w);
-    DrawCarouselDots(canvas, 0);
+    DrawCarouselDots(canvas, 0, snapshot.CarouselCount());
 }
 
 void SplitBodyTwoLines(const Canvas& canvas, const char* body, int max_w,
@@ -687,7 +690,7 @@ void DrawStickerCardTimer(Canvas& canvas, const SleepCoverSnapshot& snapshot, co
         }
     }
 
-    DrawCarouselDots(canvas, 1);
+    DrawCarouselDots(canvas, 1, snapshot.CarouselCount());
     DrawTelemetryWhisper(canvas, snapshot, canvas.width() - margin, portrait ? 364 : 266);
 }
 
@@ -774,7 +777,7 @@ void DrawStickerCardAlert(Canvas& canvas, const SleepCoverSnapshot& snapshot, co
         DrawUtf8Centered(canvas, cx, body_y2, line2, max_w);
     }
 
-    DrawCarouselDots(canvas, 1);
+    DrawCarouselDots(canvas, 1, snapshot.CarouselCount());
 }
 
 void DrawStickerCheckbox(Canvas& canvas, int x, int y, bool completed, uint8_t priority) {
@@ -875,17 +878,51 @@ void DrawStickerCardTodo(Canvas& canvas, const SleepCoverSnapshot& snapshot, con
         }
     }
 
-    DrawCarouselDots(canvas, 2);
+    DrawCarouselDots(canvas, 2, snapshot.CarouselCount());
     if (!portrait) {
         DrawTelemetryWhisper(canvas, snapshot, canvas.width() - margin, 266);
     }
 }
 
+void DrawStickerCardCustomBitmap(Canvas& canvas, const SleepCoverSnapshot& snapshot) {
+    if (!snapshot.custom_card_1bpp ||
+        snapshot.custom_card_size != SleepCoverSnapshot::kCustomCardBytes) {
+        return;
+    }
+    if (!canvas.portrait()) {
+        // Direct 400x300 1bpp native copy (bit 1 = white, bit 0 = black).
+        std::memcpy(canvas.data(), snapshot.custom_card_1bpp, Canvas::kFrameBytes);
+    } else {
+        // Center-crop / fit landscape 400x300 bitmap cleanly into 300x400 portrait canvas.
+        const int ox = 0;
+        const int oy = (canvas.height() - 300) / 2;
+        const int src_x0 = (400 - 300) / 2;
+        for (int y = 0; y < 300; ++y) {
+            const uint8_t* src_row = snapshot.custom_card_1bpp + static_cast<std::size_t>(y) * 50U;
+            for (int x = 0; x < 300; ++x) {
+                const int sx = src_x0 + x;
+                const bool black = (src_row[sx >> 3] & (0x80U >> (sx & 7))) == 0;
+                canvas.Pixel(ox + x, oy + y, black);
+            }
+        }
+    }
+    // Crisp white pill backing for the 4-dot carousel indicator at bottom center.
+    const int pill_w = 88;
+    const int pill_h = 16;
+    const int px = (canvas.width() - pill_w) / 2;
+    const int py = canvas.height() - 26;
+    canvas.FillRect(px, py, pill_w, pill_h, false);
+    canvas.Rect(px, py, pill_w, pill_h, true);
+    DrawCarouselDots(canvas, 3, snapshot.CarouselCount());
+}
+
 void DrawStickerCarouselFrame(Canvas& canvas, const SleepCoverSnapshot& snapshot) {
     const auto calendar = CalendarForSleep(snapshot.clock);
-    const uint8_t card = snapshot.carousel_card < SleepCoverSnapshot::kCarouselCardCount
-        ? snapshot.carousel_card : 0;
-    if (card == 1) {
+    const uint8_t count = snapshot.CarouselCount();
+    const uint8_t card = snapshot.carousel_card < count ? snapshot.carousel_card : 0;
+    if (card == 3 && snapshot.custom_card_1bpp != nullptr) {
+        DrawStickerCardCustomBitmap(canvas, snapshot);
+    } else if (card == 1) {
         DrawStickerCardAlert(canvas, snapshot, calendar);
     } else if (card == 2) {
         DrawStickerCardTodo(canvas, snapshot, calendar);
@@ -896,7 +933,9 @@ void DrawStickerCarouselFrame(Canvas& canvas, const SleepCoverSnapshot& snapshot
 
 bool ShouldUseStickerCarousel(const SleepCoverSnapshot& snapshot) {
     return snapshot.sticker_mode || snapshot.has_todo || snapshot.has_alert ||
-           snapshot.has_weather || snapshot.has_pill;
+           snapshot.has_weather || snapshot.has_pill ||
+           (snapshot.custom_card_1bpp != nullptr &&
+            snapshot.custom_card_size == SleepCoverSnapshot::kCustomCardBytes);
 }
 
 }  // namespace

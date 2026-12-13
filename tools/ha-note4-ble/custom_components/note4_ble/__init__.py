@@ -17,12 +17,15 @@ from .const import (
     ATTR_BODY,
     ATTR_CHIME_ID,
     ATTR_CHIME_ON_EXPIRE,
+    ATTR_CLEAR,
     ATTR_FORCE,
     ATTR_GENERATION,
     ATTR_ICON_ID,
     ATTR_IGNORE_QUIET_HOURS,
+    ATTR_IMAGE_PATH,
     ATTR_INVERTED,
     ATTR_MESSAGE,
+    ATTR_MODE,
     ATTR_MUTED,
     ATTR_SEVERITY,
     ATTR_TEXT,
@@ -47,6 +50,7 @@ from .const import (
     DOMAIN,
     SERVICE_ENROLL,
     SERVICE_PLAY_CHIME,
+    SERVICE_PUSH_CARD_IMAGE,
     SERVICE_SEND_ALERT,
     SERVICE_SET_AUDIO_MUTE,
     SERVICE_SET_STATUS_PILL,
@@ -194,6 +198,22 @@ def _register_services(hass: HomeAssistant) -> None:
             if isinstance(manager, Note4BleSyncManager):
                 await manager.async_set_audio_mute(muted=muted)
 
+    async def _handle_push_card_image(call: ServiceCall) -> None:
+        mode = str(call.data.get(ATTR_MODE, "climate_24h"))
+        image_path = str(call.data.get(ATTR_IMAGE_PATH, ""))
+        title = str(call.data.get(ATTR_TITLE, ""))
+        clear = bool(call.data.get(ATTR_CLEAR, False))
+        auto_focus = bool(call.data.get(ATTR_AUTO_FOCUS, True))
+        for manager in list(hass.data.get(DOMAIN, {}).values()):
+            if isinstance(manager, Note4BleSyncManager):
+                await manager.async_push_card_image(
+                    mode=mode,
+                    image_path=image_path,
+                    title=title,
+                    clear=clear,
+                    auto_focus=auto_focus,
+                )
+
     if not hass.services.has_service(DOMAIN, SERVICE_SYNC_NOW):
         hass.services.async_register(
             DOMAIN,
@@ -299,6 +319,23 @@ def _register_services(hass: HomeAssistant) -> None:
             _handle_set_audio_mute,
             schema=vol.Schema({vol.Required(ATTR_MUTED): cv.boolean}),
         )
+    if not hass.services.has_service(DOMAIN, SERVICE_PUSH_CARD_IMAGE):
+        hass.services.async_register(
+            DOMAIN,
+            SERVICE_PUSH_CARD_IMAGE,
+            _handle_push_card_image,
+            schema=vol.Schema(
+                {
+                    vol.Optional(ATTR_MODE, default="climate_24h"): vol.In(
+                        ("climate_24h", "image")
+                    ),
+                    vol.Optional(ATTR_IMAGE_PATH, default=""): cv.string,
+                    vol.Optional(ATTR_TITLE, default=""): cv.string,
+                    vol.Optional(ATTR_CLEAR, default=False): cv.boolean,
+                    vol.Optional(ATTR_AUTO_FOCUS, default=True): cv.boolean,
+                }
+            ),
+        )
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
@@ -338,4 +375,5 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         hass.services.async_remove(DOMAIN, SERVICE_PLAY_CHIME)
         hass.services.async_remove(DOMAIN, SERVICE_SPEAK)
         hass.services.async_remove(DOMAIN, SERVICE_SET_AUDIO_MUTE)
+        hass.services.async_remove(DOMAIN, SERVICE_PUSH_CARD_IMAGE)
     return unload_ok

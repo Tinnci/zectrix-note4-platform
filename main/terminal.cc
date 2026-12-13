@@ -12,13 +12,20 @@
 #include "note4_foreground_dispatch.h"
 #include "note4_input_service.h"
 #include "note4_language_setting.h"
+#include "note4_locale.h"
+#include "note4_log.h"
 #include "note4_log_event.h"
+#include "note4_power_telemetry.h"
 #include "note4_storage_service.h"
 
 #include "note4_boot_guard.h"
 #if CONFIG_NOTE4_ENABLE_CONNECTIVITY
+#include "note4_alert_sync.h"
 #include "note4_connectivity_service.h"
 #include "note4_sntp_sync.h"
+#include "note4_status_pill_sync.h"
+#include "note4_todo_sync.h"
+#include "note4_weather_sync.h"
 #endif
 
 namespace note4::terminal {
@@ -31,22 +38,150 @@ RTC_DATA_ATTR uint32_t g_auto_focused_alert_revision = 0;
 RTC_DATA_ATTR bool g_alert_auto_focused = false;
 }  // namespace
 
+uint8_t TerminalApp::CarouselCardCount() const {
+    return HasCustomCard()
+        ? app::SleepCoverSnapshot::kMaxCarouselCardCount
+        : app::SleepCoverSnapshot::kCarouselCardCount;
+}
+
+bool TerminalApp::HasCustomCard() const {
+    return custom_card_1bpp_ != nullptr;
+}
+
 uint8_t TerminalApp::ActiveCarouselCard() const {
-    return g_active_carousel_card < app::SleepCoverSnapshot::kCarouselCardCount
-        ? g_active_carousel_card : 0;
+    const uint8_t count = CarouselCardCount();
+    return g_active_carousel_card < count ? g_active_carousel_card : 0;
 }
 
 void TerminalApp::SetActiveCarouselCard(uint8_t card) {
-    g_active_carousel_card = card % app::SleepCoverSnapshot::kCarouselCardCount;
+    const uint8_t count = CarouselCardCount();
+    g_active_carousel_card = card % count;
     g_alert_auto_focused = false;
 }
 
 void TerminalApp::ShiftCarouselCard(int delta) {
-    constexpr int kCount = static_cast<int>(app::SleepCoverSnapshot::kCarouselCardCount);
+    const int kCount = static_cast<int>(CarouselCardCount());
     const int current = static_cast<int>(ActiveCarouselCard());
     const int next = ((current + delta) % kCount + kCount) % kCount;
     g_active_carousel_card = static_cast<uint8_t>(next);
     g_alert_auto_focused = false;
+}
+
+bool TerminalApp::PollCardBitmap() {
+#if CONFIG_NOTE4_ENABLE_CONNECTIVITY
+    if (!connectivity_) return false;
+    connectivity::ConnectivityService::CardBitmapUpdate update{};
+    if (!connectivity_->TakeCardBitmap(&update)) return false;
+    if (update.clear) {
+        custom_card_1bpp_.reset();
+        custom_card_revision_ = update.revision;
+        if (g_active_carousel_card >= app::SleepCoverSnapshot::kCarouselCardCount) {
+            g_active_carousel_card = 0;
+        }
+        return true;
+    }
+    if (update.pixels_1bpp && update.size == app::SleepCoverSnapshot::kCustomCardBytes) {
+        custom_card_1bpp_ = std::move(update.pixels_1bpp);
+        custom_card_revision_ = update.revision;
+        if (update.auto_focus) {
+            SetActiveCarouselCard(3);
+        }
+        return true;
+    }
+#endif
+    return false;
+}
+
+void TerminalApp::SetQuickToast(const char* text) {
+    quick_inspector_toast_.fill(0);
+    if (text && text[0]) {
+        std::snprintf(quick_inspector_toast_.data(), quick_inspector_toast_.size(), "%s", text);
+        quick_inspector_toast_until_us_ = time_->MonotonicMicroseconds() + 3000000LL;
+    } else {
+        quick_inspector_toast_until_us_ = 0;
+    }
+}
+
+void TerminalApp::PopulateQuickInspectorSnapshot(app::QuickInspectorSnapshot* out) {
+    if (!out) return;
+    *out = {};
+    auto& snap = *out;
+#if CONFIG_NOTE4_ENABLE_CONNECTIVITY
+    if (connectivity_) {
+        const auto link = connectivity_->Snapshot();
+        snap.ble_connected =
+            link.state == connectivity::ConnectivityState::kProtocolNegotiatedLocal ||
+            link.state == connectivity::ConnectivityState::kLinkReady ||
+            link.state == connectivity::ConnectivityState::kSecure;
+        snap.ble_advertising =
+            link.state == connectivity::ConnectivityState::kAdvertising ||
+            link.state == connectivity::ConnectivityState::kPairing;
+        snap.hub_psk_provisioned = link.hub_psk_provisioned;
+        snap.peer_authorized = link.peer_authorized;
+        snap.sync_converged = link.sync_converged;
+        snap.ble_mtu = link.ble_mtu;
+        snap.has_last_sync = link.has_last_sync;
+        snap.last_sync_age_s = link.last_sync_age_s;
+
+        auto read_rev = [&](uint16_t key) -> uint32_t {
+            uint8_t scratch[256]{};
+            std::size_t sz = sizeof(scratch);
+            uint32_t rev = 0;
+            return connectivity_->ReadDurableState(key, &rev, scratch, &sz) ==
+                           companion::SyncStatus::kOk
+                       ? rev : 0;
+        };
+        snap.rev_weather = read_rev(companion::kWeatherSyncKey);
+        snap.rev_todo = read_rev(companion::kTodoSyncKey);
+        snap.rev_alert = read_rev(companion::kAlertSyncKey);
+        snap.rev_pill = read_rev(companion::kStatusPillSyncKey);
+    }
+#endif
+    snap.rev_card = custom_card_revision_;
+
+    const auto power = power_->ReadSnapshot();
+    snap.battery_valid = power.battery_valid && !power.battery_absent;
+    snap.battery_mv = power.battery_mv;
+    snap.battery_percent = power.battery_percent;
+    snap.charging = power.charging;
+
+    const auto telem = power::ReadPowerTelemetry();
+    snap.panel_temp_deci_c = telem.panel_temp_deci_c;
+    snap.daily_energy_mj = telem.epd_energy_mj_total;
+    snap.epd_partial_count = telem.epd_partial_count;
+    snap.epd_full_count = telem.epd_full_count;
+    snap.wake_count = telem.wake_count;
+
+    if (system_) {
+        note4::system::SystemSnapshot sys{};
+        if (system_->ReadSnapshot(&sys) == ESP_OK) {
+            snap.free_heap_kb = sys.diagnostics.free_internal_heap_bytes / 1024U;
+        }
+    }
+    snap.audio_muted = audio_ != nullptr && audio_->Muted();
+    const auto clk = time_->Now();
+    snap.quiet_hours_active =
+        clk.source != time::ClockSource::Uptime &&
+        audio::IsQuietHours(clk.value.hour, clk.value.minute);
+
+    const int64_t now_us = time_->MonotonicMicroseconds();
+    if (quick_inspector_toast_until_us_ > 0 && now_us < quick_inspector_toast_until_us_) {
+        snap.toast = quick_inspector_toast_;
+    } else {
+        quick_inspector_toast_.fill(0);
+        quick_inspector_toast_until_us_ = 0;
+    }
+
+    const auto filter = quick_inspector_.log_filter();
+    const auto max_level = filter == app::QuickLogFilter::WarnErr
+        ? note4::log::LogLevel::kWarn
+        : note4::log::LogLevel::kVerbose;
+    const bool sync_only = filter == app::QuickLogFilter::Sync;
+    auto& logs = note4::log::SystemLogs();
+    snap.log_count = logs.CopyRecent(snap.logs.data(), snap.logs.size(), max_level, sync_only);
+    const auto stats = logs.Stats();
+    snap.dropped_logs = stats.dropped;
+    snap.latest_log_seq = stats.latest;
 }
 
 uint32_t TerminalApp::DismissedAlertRevision() const {
@@ -331,7 +466,9 @@ void TerminalApp::RunApplicationShell() {
         const TickType_t timeout = busy ? TickType_t{1} : pdMS_TO_TICKS(250);
         const bool received = input_->Wait(&event, timeout);
         UpdateSystemStatus();
+        const bool card_updated = PollCardBitmap();
         if (received && app::MapNavigation(event) == app::Navigation::Shutdown) {
+            quick_inspector_.Close();
             runtime.Stop();
             break;
         }
@@ -339,11 +476,98 @@ void TerminalApp::RunApplicationShell() {
         if (maintenance_operation_ >= cli::ControlOperation::kReboot &&
             time_->MonotonicMicroseconds() >= maintenance_ready_us_) {
             // This point is outside every SDK callback, including diagnostic waits.
+            quick_inspector_.Close();
             executing_maintenance_ = true;
             runtime.Stop();
             break;
         }
 #endif
+        if (runtime.state() == sdk::LifecycleState::Active) {
+            // Global 1-gesture OverlayHost: Hold UP from ANY screen summons the
+            // Sync Status & Live Log Inspector without tearing down the active app.
+            if (!quick_inspector_.is_open() && received &&
+                app::MapNavigation(event) == app::Navigation::QuickPanel) {
+                quick_inspector_.Open();
+                SetQuickToast(nullptr);
+                PopulateQuickInspectorSnapshot(&quick_inspector_snapshot_);
+                quick_inspector_.ClampScroll(quick_inspector_snapshot_.log_count);
+                quick_inspector_last_log_seq_ = quick_inspector_snapshot_.latest_log_seq;
+                quick_inspector_next_poll_us_ = time_->MonotonicMicroseconds() + 1500000LL;
+                ui_.ShowQuickInspector(quick_inspector_, quick_inspector_snapshot_, true);
+                continue;
+            }
+            if (quick_inspector_.is_open()) {
+                if (received) {
+                    PopulateQuickInspectorSnapshot(&quick_inspector_snapshot_);
+                    const auto decision = quick_inspector_.Handle(
+                        event, quick_inspector_snapshot_.log_count);
+                    if (decision == app::QuickInspectorDecision::Shutdown) {
+                        quick_inspector_.Close();
+                        runtime.Stop();
+                        break;
+                    }
+                    if (decision == app::QuickInspectorDecision::Close) {
+                        SetQuickToast(nullptr);
+                        const auto restored = runtime.RequestForegroundRender(sdk::RenderIntent::Quality);
+                        if (!complete(restored)) return;
+                        continue;
+                    }
+                    if (decision == app::QuickInspectorDecision::OpenApps) {
+                        SetQuickToast(nullptr);
+                        launcher_open_deck_requested_ = true;
+                        const auto home_res = runtime.RequestHome();
+                        if (!complete(home_res)) return;
+                        continue;
+                    }
+                    bool full = decision == app::QuickInspectorDecision::RenderQuality;
+                    if (decision == app::QuickInspectorDecision::SyncNow) {
+                        PulseBeaconSync();
+                        SetQuickToast(i18n::Tr(i18n::Text::QuickSyncPulsed));
+                    } else if (decision == app::QuickInspectorDecision::ToggleMute) {
+                        if (audio_) {
+                            const bool next_muted = !audio_->Muted();
+                            audio_->SetMuted(next_muted);
+                            SetQuickToast(i18n::Tr(next_muted
+                                ? i18n::Text::QuickAudioMuted : i18n::Text::QuickAudioUnmuted));
+#if CONFIG_NOTE4_ENABLE_CONNECTIVITY
+                            UpdateBeaconStatus();
+#endif
+                        }
+                    } else if (decision == app::QuickInspectorDecision::FullRefresh) {
+                        SetQuickToast(i18n::Tr(i18n::Text::QuickRefreshed));
+                        full = true;
+                    }
+                    if (decision != app::QuickInspectorDecision::None) {
+                        PopulateQuickInspectorSnapshot(&quick_inspector_snapshot_);
+                        quick_inspector_.ClampScroll(quick_inspector_snapshot_.log_count);
+                        quick_inspector_last_log_seq_ = quick_inspector_snapshot_.latest_log_seq;
+                        quick_inspector_next_poll_us_ = time_->MonotonicMicroseconds() + 1500000LL;
+                        ui_.ShowQuickInspector(quick_inspector_, quick_inspector_snapshot_, full);
+                    }
+                } else {
+                    const int64_t now_us = time_->MonotonicMicroseconds();
+                    if (card_updated || now_us >= quick_inspector_next_poll_us_) {
+                        quick_inspector_next_poll_us_ = now_us + 1500000LL;
+                        PopulateQuickInspectorSnapshot(&quick_inspector_snapshot_);
+                        const bool toast_expired = quick_inspector_toast_until_us_ > 0 &&
+                            now_us >= quick_inspector_toast_until_us_;
+                        if (card_updated || toast_expired ||
+                            quick_inspector_snapshot_.latest_log_seq != quick_inspector_last_log_seq_) {
+                            quick_inspector_.ClampScroll(quick_inspector_snapshot_.log_count);
+                            quick_inspector_last_log_seq_ = quick_inspector_snapshot_.latest_log_seq;
+                            ui_.ShowQuickInspector(quick_inspector_, quick_inspector_snapshot_, false);
+                        }
+                    }
+                }
+                continue;
+            }
+            if (card_updated &&
+                (std::strcmp(runtime.foreground_id().c_str(), "launcher") == 0 ||
+                 std::strcmp(runtime.foreground_id().c_str(), "clock") == 0)) {
+                const auto repainted = runtime.RequestForegroundRender(sdk::RenderIntent::Fast);
+                if (!complete(repainted)) return;
+            }
+        }
         if (runtime.state() == sdk::LifecycleState::Failsafe) {
             const auto key = received ? app::MapNavigation(event) : app::Navigation::None;
             if (key == app::Navigation::Confirm || key == app::Navigation::Back) {

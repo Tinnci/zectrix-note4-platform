@@ -125,6 +125,69 @@ void LogBuffer::Push(LogLevel level, const char* text, bool shortened) {
         std::memcpy(record.text.data() + offset, marker, sizeof(marker));
     }
     ++count_;
+    // Mirror a compact preview into the non-destructive display history ring.
+    if (history_count_ == history_.size()) {
+        history_head_ = (history_head_ + 1) % history_.size();
+        --history_count_;
+    }
+    auto& preview = history_[(history_head_ + history_count_) % history_.size()];
+    preview.level = record.level;
+    preview.sequence = record.sequence;
+    preview.uptime_ms = record.uptime_ms;
+    preview.tag.fill(0);
+    std::size_t tag_len = std::strlen(record.tag.data());
+    if (tag_len > kLogPreviewTagBytes) tag_len = kLogPreviewTagBytes;
+    if (tag_len) std::memcpy(preview.tag.data(), record.tag.data(), tag_len);
+    // Strip leading "I (12345) tag: " prefix when present so small E-Ink screens
+    // display the concise structured message body directly.
+    const char* body = record.text.data();
+    if (record.tag[0] != '\0') {
+        const char* colon = std::strstr(body, ": ");
+        if (colon != nullptr && colon - body < 48) {
+            body = colon + 2;
+        }
+    }
+    preview.text.fill(0);
+    std::size_t body_len = std::strlen(body);
+    if (body_len > kLogPreviewTextBytes) body_len = kLogPreviewTextBytes;
+    if (body_len) std::memcpy(preview.text.data(), body, body_len);
+    ++history_count_;
+}
+
+namespace {
+bool IsSyncOrRadioTag(const char* tag) {
+    if (!tag || !tag[0]) return false;
+    static constexpr const char* kPrefixes[] = {
+        "ble", "sync", "conn", "hub", "sntp", "wifi", "edge", "audio", "power", "epd", "terminal",
+    };
+    for (const char* prefix : kPrefixes) {
+        const std::size_t len = std::strlen(prefix);
+        if (std::strncmp(tag, prefix, len) == 0) return true;
+    }
+    return false;
+}
+}  // namespace
+
+std::size_t LogBuffer::CopyRecent(LogPreview* out, std::size_t max_count,
+                                  LogLevel max_level, bool sync_only) const {
+    if (!out || max_count == 0) return 0;
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (history_count_ == 0) return 0;
+    // Walk newest-to-oldest to select the latest matching records, then reverse
+    // into chronological oldest-to-newest order for terminal-style display.
+    std::size_t copied = 0;
+    for (std::size_t offset = 0; offset < history_count_ && copied < max_count; ++offset) {
+        const std::size_t idx =
+            (history_head_ + history_count_ - 1 - offset) % history_.size();
+        const auto& item = history_[idx];
+        if (static_cast<uint8_t>(item.level) > static_cast<uint8_t>(max_level)) continue;
+        if (sync_only && !IsSyncOrRadioTag(item.tag.data())) continue;
+        out[copied++] = item;
+    }
+    for (std::size_t i = 0; i < copied / 2; ++i) {
+        std::swap(out[i], out[copied - 1 - i]);
+    }
+    return copied;
 }
 
 bool LogBuffer::Pop(LogRecord* record) {

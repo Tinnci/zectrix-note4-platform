@@ -197,6 +197,11 @@ app::SleepCoverSnapshot TerminalApp::ReadSleepCover() {
     snapshot.quiet_hours_active =
         snapshot.clock.source != time::ClockSource::Uptime &&
         audio::IsQuietHours(snapshot.clock.value.hour, snapshot.clock.value.minute);
+    if (custom_card_1bpp_) {
+        snapshot.custom_card_1bpp = custom_card_1bpp_.get();
+        snapshot.custom_card_size = app::SleepCoverSnapshot::kCustomCardBytes;
+        snapshot.custom_card_revision = custom_card_revision_;
+    }
     snapshot.carousel_card = ActiveCarouselCard();
     return snapshot;
 }

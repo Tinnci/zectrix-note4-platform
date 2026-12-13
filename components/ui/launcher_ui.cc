@@ -1,7 +1,8 @@
 #include "note4_locale.h"
 #include "ui_engine.h"
 #include "layout.h"
-#include "focus_indicator.h"
+#include "ui_flex.h"
+#include "ui_widgets.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -53,6 +54,11 @@ constexpr IconGlyph kToolsIcon = {
     0x0000, 0x01e0, 0x03c0, 0x0780, 0x07c2, 0x07e6, 0x07fc, 0x03fc,
     0x07f0, 0x0fe0, 0x1f00, 0x3e00, 0x7c00, 0x5800, 0x7000, 0x0000,
 };
+// Terminal + sync arrows glyph for Sync & Logs / Connectivity tile.
+constexpr IconGlyph kSyncIcon = {
+    0x0000, 0x7ffe, 0x4002, 0x5002, 0x4802, 0x4402, 0x4832, 0x5002,
+    0x4002, 0x7e3e, 0x0060, 0x03f8, 0x0404, 0x03f0, 0x00c0, 0x0000,
+};
 
 const IconGlyph& GlyphForIcon(Icon icon) {
     switch (icon) {
@@ -62,6 +68,7 @@ const IconGlyph& GlyphForIcon(Icon icon) {
         case Icon::Sleep: return kSleepIcon;
         case Icon::Settings: return kSettingsIcon;
         case Icon::Tools: return kToolsIcon;
+        case Icon::Sync: return kSyncIcon;
         case Icon::App: return kAppIcon;
     }
     return kAppIcon;
@@ -77,85 +84,63 @@ void DrawIcon(Canvas& canvas, note4::app::ApplicationIcon icon, int x, int y, in
     }
 }
 
-// The same editorial geometry is used in both orientations. Only its width changes.
-void DrawOverview(Canvas& canvas, const note4::time::ClockSnapshot& clock,
-                  const note4::app::ReadingOverview& reading, bool active) {
-    constexpr int date_x = 16, divider_x = 84, reading_x = 96;
-    const int right = canvas.width() - 16;
-    const int text_width = right - reading_x - 8;
-    canvas.Line(divider_x, 54, divider_x, 122);
-    note4::ui::DrawFocusRail(canvas, {92, 52, right - 92, 74}, active);
+void DrawTileIconCallback(Canvas& canvas, int x, int y, int size, bool ink, void* ctx) {
+    const auto icon = *static_cast<const Icon*>(ctx);
+    DrawIcon(canvas, icon, x, y, size, ink);
+}
 
-    if (clock.source != note4::time::ClockSource::Uptime && note4::time::IsValid(clock.value)) {
-        constexpr Text months[] = {Text::Jan, Text::Feb, Text::Mar, Text::Apr, Text::May, Text::Jun,
-            Text::Jul, Text::Aug, Text::Sep, Text::Oct, Text::Nov, Text::Dec};
-        constexpr Text weekdays[] = {Text::Sun, Text::Mon, Text::Tue, Text::Wed, Text::Thu, Text::Fri, Text::Sat};
-        const auto& date = clock.value;
-        const auto weekday = (note4::time::CalendarSeconds(date) / 86400 + 4) % 7;
-        char value[32];
-        std::snprintf(value, sizeof(value), Tr(Text::HomeDate), Tr(months[date.month - 1]), date.day);
-        canvas.UiText(date_x, 62, value, 64, Canvas::UiFace::Compact);
-        canvas.UiText(date_x, 84, Tr(weekdays[weekday]), 64, Canvas::UiFace::Caption);
-        std::snprintf(value, sizeof(value), "%04d", date.year);
-        canvas.UiText(date_x, 108, value, 64, Canvas::UiFace::Caption);
+// Compact single-row reading strip replacing the old 100px PDA hero banner,
+// preserving full keyboard access to Continue Reading while giving 80%+ of
+// the 4:3 screen back to the minimalist 2x3 Swiss App Deck.
+void DrawCompactReadingStrip(Canvas& canvas, note4::ui::Rect strip,
+                             const note4::app::ReadingOverview& reading,
+                             bool active) {
+    if (strip.IsEmpty()) return;
+    if (active) {
+        note4::ui::widgets::FillRoundedRect(canvas, strip, true);
     } else {
-        canvas.UiText(date_x, 60, Tr(Text::Date), 64, Canvas::UiFace::Selected);
-        canvas.UiText(date_x, 84, Tr(Text::NotSet), 64, Canvas::UiFace::Caption);
-        canvas.UiText(date_x, 108, Tr(Text::UseClock), 64, Canvas::UiFace::Caption);
+        note4::ui::widgets::FillRoundedRect(canvas, strip, false);
+        note4::ui::widgets::DrawRoundedRect(canvas, strip, true);
     }
+
+    const int icon_size = 16;
+    DrawIcon(canvas, Icon::Book, strip.x + 8, strip.center_y() - icon_size / 2, icon_size, !active);
 
     using State = note4::app::ReadingOverview::State;
-    const Text heading = reading.state == State::Saved ? Text::ContinueReading :
-        reading.state == State::Unavailable ? Text::PocketTerminal : Text::OpenLibrary;
-    canvas.UiText(reading_x, 54, Tr(heading), text_width, Canvas::UiFace::Label);
-    if (reading.state == State::Saved) {
-        auto title = reading.book_id;
-        title.back() = '\0';
-        // The extension drops to a regular 18px face on the shared baseline (design: ".epub").
-        const char* dot = std::strrchr(title.data(), '.');
-        const char* ext = dot && dot != title.data() && dot[1] ? dot : nullptr;
-        auto stem = title;
-        if (ext) {
-            std::memcpy(stem.data(), title.data(), static_cast<std::size_t>(ext - title.data()));
-            stem[ext - title.data()] = '\0';
-        }
-        const int ext_width = ext ? canvas.UiTextWidth(ext, Canvas::UiFace::Navigation) : 0;
-        if (ext && canvas.UiTextWidth(stem.data(), Canvas::UiFace::Heading) + ext_width <= text_width) {
-            const int stem_width = canvas.UiTextWidth(stem.data(), Canvas::UiFace::Heading);
-            canvas.UiText(reading_x, 78, stem.data(), stem_width, Canvas::UiFace::Heading);
-            canvas.UiText(reading_x + stem_width, 82, ext, ext_width, Canvas::UiFace::Navigation);
-        } else {
-            canvas.UiText(reading_x, 78, title.data(), text_width, Canvas::UiFace::Heading);
-        }
+    char right_label[24]{};
+    const char* primary = Tr(Text::OpenLibrary);
+    auto title_copy = reading.book_id;
+    title_copy.back() = '\0';
+    if (reading.state == State::Saved && title_copy[0] != '\0') {
+        primary = title_copy.data();
         const unsigned progress = std::min<unsigned>(reading.progress_per_mille, 1000);
-        char value[24];
-        std::snprintf(value, sizeof(value), "%u.%u%%", progress / 10, progress % 10);
-        const int label_x = right - 8 - canvas.UiTextWidth(value, Canvas::UiFace::Caption);
-        canvas.UiText(label_x, 108, value, right - label_x, Canvas::UiFace::Caption);
-        const int bar_width = std::max(0, label_x - reading_x - 12);
-        canvas.Line(reading_x, 114, reading_x + bar_width, 114);
-        canvas.FillRect(reading_x, 112, static_cast<int>(bar_width * progress / 1000), 3, true);
-    } else {
-        const Text detail = reading.state == State::Empty ? Text::ChooseFirstBook :
-            reading.state == State::Error ? Text::ProgressUnavailable : Text::ClockCoversTools;
-        const char* hint = reading.state == State::Empty ? "TXT / EPUB" :
-            Tr(reading.state == State::Error ? Text::OkRetry : Text::ChooseAppBelow);
-        canvas.UiText(reading_x, 84, Tr(detail), text_width, Canvas::UiFace::Caption);
-        canvas.UiText(reading_x, 108, hint, text_width, Canvas::UiFace::Caption);
+        std::snprintf(right_label, sizeof(right_label), "%u.%u%%", progress / 10, progress % 10);
+    } else if (reading.state == State::Error) {
+        primary = Tr(Text::ProgressUnavailable);
+    } else if (reading.state == State::Unavailable) {
+        primary = Tr(Text::PocketTerminal);
     }
 
-    // Ben-Day accent: bounded procedural ink, anchored to the logical screen.
-    // It never follows focus, sits behind no text, and needs no bitmap or timer.
-    // Staggered single-pixel stipple, denser than the earlier sparse rows (design: light band).
-    for (int row = 0, y = 130; y < 152; y += 3, ++row)
-        for (int x = 92 + (row & 1) * 2; x < right; x += 4)
-            canvas.Pixel(x, y, true);
+    const int right_w = right_label[0]
+        ? canvas.UiTextWidth(right_label, Canvas::UiFace::Micro) + 8
+        : 0;
+    const int text_x = strip.x + 30;
+    const int avail_w = std::max(0, strip.width - 38 - right_w);
+    const auto face = active ? Canvas::UiFace::Selected : Canvas::UiFace::Caption;
+    const int ty = strip.y + std::max(0, (strip.height - Canvas::UiTextHeight(face)) / 2);
+    canvas.UiText(text_x, ty, primary, avail_w, face, active);
+    if (right_label[0]) {
+        const int rw = canvas.UiTextWidth(right_label, Canvas::UiFace::Micro);
+        const int ry = strip.y + std::max(0, (strip.height - Canvas::UiTextHeight(Canvas::UiFace::Micro)) / 2);
+        canvas.UiText(strip.right() - 8 - rw, ry, right_label, rw, Canvas::UiFace::Micro, active);
+    }
 }
 }  // namespace
 
 esp_err_t UiEngine::ShowLauncher(const note4::app::LauncherController& launcher,
                                  const note4::time::ClockSnapshot& clock,
                                  const note4::app::ReadingOverview& reading, bool full_refresh) {
+    (void)clock;
     using Scene = note4::app::LauncherScene;
     const auto count = launcher.count();
     if (launcher.scene() == Scene::Tools) {
@@ -171,7 +156,7 @@ esp_err_t UiEngine::ShowLauncher(const note4::app::LauncherController& launcher,
     }
     if (launcher.scene() != Scene::Home) return ESP_ERR_INVALID_STATE;
 
-    const char* footer = Tr(Text::NavOpenOff);
+    const char* footer = Tr(Text::AppDeckFooter);
     if (launcher.overview_selected()) {
         footer = reading.state == note4::app::ReadingOverview::State::Saved
             ? Tr(Text::NavReadOff) : Tr(Text::NavLibraryOff);
@@ -188,43 +173,45 @@ esp_err_t UiEngine::ShowLauncher(const note4::app::LauncherController& launcher,
     }
 
     auto shell = EnterPage(note4::ui::PageSpec()
-        .Title(Tr(Text::Home))
+        .Title(Tr(Text::AppDeckTitle))
         .QuietTitle()
         .Footer(footer)
         .Badge(pages_str[0] ? pages_str : nullptr));
 
-    DrawOverview(canvas_, clock, reading, launcher.overview_selected());
+    const note4::ui::Rect content = shell.body().Inset(12, 4);
+    note4::ui::Rect grid_bounds = content;
+
+    if (launcher.has_reading_overview()) {
+        const auto rows = note4::ui::FlexLayout::Column(content, 6, {
+            note4::ui::FlexItem::Fixed(28),
+            note4::ui::FlexItem::Weight(1),
+        });
+        DrawCompactReadingStrip(canvas_, rows.At(0), reading, launcher.overview_selected());
+        grid_bounds = rows.At(1);
+    }
 
     if (tiles == 0) {
-        canvas_.TextCentered(shell.portrait() ? 250 : 188, Tr(Text::NoApps));
+        canvas_.TextCentered(grid_bounds.center_y() - 8, Tr(Text::NoApps));
     } else {
         const auto first = launcher.tile_offset() + page * per_page;
         const auto visible = std::min(per_page, count - first);
 
-        // Responsive grid: 2 columns in landscape (width 376), 1 column in portrait (width 276).
-        const int top_y = 156;
-        const int area_h = FooterTop() - 6 - top_y;
-        const int gap_y = shell.portrait() ? 0 : 6;
-        const note4::ui::Rect tiles_area(16, top_y, shell.width() - 32, area_h);
-        const auto grid = note4::ui::UniformGrid::Fit(
-            tiles_area, static_cast<int>(per_page), 160, 8, gap_y);
+        // Minimalist Swiss App Deck: 3x2 in 4:3 landscape, 2x3 in 3:4 portrait.
+        const int cols = shell.portrait() ? 2 : 3;
+        const int rows_n = shell.portrait() ? 3 : 2;
+        const note4::ui::UniformGrid grid(grid_bounds, cols, rows_n, 8, 8);
 
         for (std::size_t slot = 0; slot < visible; ++slot) {
             const auto index = first + slot;
             const auto entry = launcher.EntryAt(index);
             const auto cell = grid.Cell(static_cast<int>(slot));
-            const bool active = index == launcher.selected() && entry.state != note4::app::LauncherEntryState::Unavailable;
-            const char* status = EntryStatus(entry.state);
-            const int status_width = std::min(canvas_.UiTextWidth(status, Canvas::UiFace::Caption), cell.width / 3);
-
-            note4::ui::DrawFocusRail(canvas_, cell, active);
-            DrawIcon(canvas_, entry.icon, cell.x + 12, cell.y + (cell.height - 22) / 2, 22, true);
-            canvas_.UiText(cell.x + 46, cell.y + (cell.height - 22) / 2,
-                           Tr(entry.label_text, entry.label), cell.width - 54 - (status_width ? status_width + 12 : 0),
-                           note4::ui::FocusTextFace(active));
-            if (status_width) canvas_.UiText(cell.right() - 8 - status_width,
-                cell.y + (cell.height - 18) / 2, status, status_width, Canvas::UiFace::Caption);
-            canvas_.Line(cell.x + 12, cell.bottom() - 1, cell.right() - 1, cell.bottom() - 1);
+            Icon icon = entry.icon;
+            note4::ui::widgets::IconTileSpec tile{};
+            tile.label = Tr(entry.label_text, entry.label);
+            tile.status = EntryStatus(entry.state);
+            tile.focused = index == launcher.selected();
+            tile.available = entry.state != note4::app::LauncherEntryState::Unavailable;
+            note4::ui::widgets::DrawIconTile(canvas_, cell, tile, DrawTileIconCallback, &icon);
         }
     }
     return shell.Commit(full_refresh);

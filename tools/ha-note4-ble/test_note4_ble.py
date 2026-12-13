@@ -1370,6 +1370,79 @@ class TestNote4BleIntegration(unittest.TestCase):
         self.assertEqual(mgr.epd_total_refreshes, 24)
         self.assertEqual(mgr.last_ble_mtu, 256)
 
+    def test_card4_renderer_rle_and_stream_framing(self) -> None:
+        from custom_components.note4_ble.card_renderer import (
+            CARD_BYTES,
+            RoomReading,
+            render_climate_card_1bpp,
+        )
+        from custom_components.note4_ble.protocol import (
+            STREAM_CARD_ACK_MESSAGE_TYPE,
+            STREAM_CARD_BEGIN_MESSAGE_TYPE,
+            STREAM_CARD_CHUNK_MESSAGE_TYPE,
+            STREAM_CARD_END_MESSAGE_TYPE,
+            build_card_stream_begin_frame,
+            build_card_stream_chunk_frame,
+            build_card_stream_end_frame,
+            decode_packbits_rle,
+            encode_packbits_rle,
+            parse_card_stream_ack,
+        )
+        import zlib
+
+        raw = render_climate_card_1bpp(
+            title="HOME CLIMATE 24H",
+            samples=[21.2, 20.9, 21.8, 23.4, 24.1, 22.8, 22.0],
+            rooms=[
+                RoomReading("LIVING", "23.4C", "RH 48%"),
+                RoomReading("BEDROOM", "22.1C", "RH 52%"),
+                RoomReading("AIR PM2.5", "14", "GOOD"),
+            ],
+        )
+        self.assertEqual(len(raw), CARD_BYTES)
+        # Ensure real ink was drawn (not blank white or solid black).
+        white_bytes = raw.count(0xFF)
+        self.assertGreater(white_bytes, CARD_BYTES // 2)
+        self.assertLess(white_bytes, CARD_BYTES - 200)
+
+        rle = encode_packbits_rle(raw)
+        self.assertLess(len(rle), 5000)  # Typical Swiss card compresses >3x!
+        self.assertEqual(decode_packbits_rle(rle), raw)
+
+        crc = zlib.crc32(rle) & 0xFFFFFFFF
+        bf = decode_frame(
+            build_card_stream_begin_frame(
+                stream_id=7, revision=42, total_bytes=len(rle), crc32=crc, sequence=3
+            )
+        )
+        self.assertEqual(bf.header.message_class, MessageClass.STREAM)
+        self.assertEqual(bf.header.message_type, STREAM_CARD_BEGIN_MESSAGE_TYPE)
+        self.assertEqual(len(bf.payload), 22)
+
+        cf = decode_frame(
+            build_card_stream_chunk_frame(stream_id=7, offset=0, chunk=rle[:120], sequence=4)
+        )
+        self.assertEqual(cf.header.message_type, STREAM_CARD_CHUNK_MESSAGE_TYPE)
+
+        ef = decode_frame(
+            build_card_stream_end_frame(stream_id=7, crc32=crc, sequence=5)
+        )
+        self.assertEqual(ef.header.message_type, STREAM_CARD_END_MESSAGE_TYPE)
+
+        ack_bytes = encode_frame(
+            FrameHeader(
+                message_class=MessageClass.STREAM,
+                flags=int(FrameFlag.RESPONSE),
+                message_type=STREAM_CARD_ACK_MESSAGE_TYPE,
+                request_id=30,
+                sequence=5,
+            ),
+            struct.pack("<HBI", 7, 0, len(rle)),
+        )
+        ack = parse_card_stream_ack(decode_frame(ack_bytes), 7)
+        self.assertEqual(ack.status, 0)
+        self.assertEqual(ack.received_bytes, len(rle))
+
 
 if __name__ == "__main__":
     unittest.main()

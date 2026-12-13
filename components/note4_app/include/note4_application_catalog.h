@@ -5,7 +5,7 @@
 
 namespace note4::app {
 
-enum class ApplicationIcon : uint8_t { App, Book, Transfer, Clock, Sleep, Settings, Tools };
+enum class ApplicationIcon : uint8_t { App, Book, Transfer, Clock, Sleep, Settings, Tools, Sync };
 
 struct ApplicationPresentation {
     ApplicationIcon icon = ApplicationIcon::App;
