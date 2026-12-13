@@ -4,6 +4,7 @@
 #include "note4_edge_page.h"
 #include "note4_input_service.h"
 #include "note4_log_event.h"
+#include "note4_sntp_sync.h"
 #include "note4_storage_service.h"
 #include "terminal_internal.h"
 #include <memory>
@@ -28,14 +29,22 @@ void TerminalApp::LoadEdgeConfiguration() {
 
 uint64_t TerminalApp::NextWakeDelay() {
     const auto power = power_->ReadSnapshot();
-    if (power.battery_valid && !power.external_power_present && power.battery_percent <= 5) return 0;
-    auto calendar = app::SleepRefreshDelayUs(sleep_cover_style_, time_->Now());
+    if (connectivity::IsLowBatteryPowerOff(power)) return 0;
+    const auto now_clock = time_->Now();
+    const auto clock = time_->Status();
+    const auto now = time_->UnixSeconds();
+    const bool clock_valid = now_clock.source != time::ClockSource::Uptime &&
+        clock.utc_offset_known && now >= 1704067200;
+    uint32_t low_batt_rec = 0;
+    const bool low_batt_flag =
+        storage_->GetUInt32(connectivity::kLowBatteryRecoveryKey, &low_batt_rec) == ESP_OK &&
+        low_batt_rec == 1;
+    auto calendar = app::SleepRefreshDelayUs(sleep_cover_style_, now_clock);
 #if CONFIG_NOTE4_ENABLE_BOOK_STORAGE
     if (edge_configuration_valid_ && edge_settings_.show_page && sleep_cover_style_ != app::SleepCoverStyle::Blank) {
         storage::BookFile file;
         uint8_t header[storage::edge::kHeaderSize];
         storage::edge::Page page;
-        const auto now = time_->UnixSeconds();
         if (storage_->OpenEdgePage(&file) == ESP_OK && file.Read(0, header, sizeof(header)) &&
             storage::edge::Decode(header, file.Size(), &page) && page.source_generation == edge_settings_.source_generation && page.Fresh(now)) {
             const uint64_t expiry = uint64_t(page.expires_at - now) * 1000000;
@@ -43,18 +52,17 @@ uint64_t TerminalApp::NextWakeDelay() {
         }
     }
 #endif
+    uint64_t delay_us = calendar;
 #if CONFIG_NOTE4_ENABLE_WIFI_HTTP && CONFIG_NOTE4_ENABLE_BOOK_STORAGE
     companion::UserConnectivityPolicy policy;
     const bool policy_valid = connectivity::StoredConnectivitySettings(storage_).LoadPolicy(&policy) == ESP_OK;
-    const auto clock = time_->Status();
-    const bool allowed = edge_configuration_valid_ && policy_valid && WifiPolicy(policy) && clock.utc_offset_known &&
+    const bool allowed = edge_configuration_valid_ && policy_valid && WifiPolicy(policy) && clock_valid &&
         connectivity::EdgePowerAllowed(edge_settings_, power.external_power_present,
             power.battery_valid && !power.battery_absent, power.battery_percent);
-    return connectivity::PlanWake(edge_settings_, time_->UnixSeconds(), clock.utc_offset_seconds,
+    delay_us = connectivity::PlanWake(edge_settings_, now, clock.utc_offset_seconds,
         edge_next_sync_at_, calendar, allowed).delay_us;
-#else
-    return calendar;
 #endif
+    return connectivity::RecoveryWakeDelayUs(power, clock_valid, low_batt_flag, delay_us);
 }
 
 bool TerminalApp::RefreshEdgeOnWake() {
@@ -66,7 +74,14 @@ bool TerminalApp::RefreshEdgeOnWake() {
     companion::UserConnectivityPolicy policy;
     const auto clock = time_->Status();
     const auto now = time_->UnixSeconds();
-    const bool allowed = clock.utc_offset_known &&
+    const bool clock_valid = time_->Now().source != time::ClockSource::Uptime &&
+        clock.utc_offset_known && now >= 1704067200;
+    if (!clock_valid) {
+        NOTE4_LOGW(kTag, "edge_sync_clock_invalid", "utc_offset_known=%u",
+                   static_cast<unsigned>(clock.utc_offset_known));
+        return false;
+    }
+    const bool allowed =
         connectivity::StoredConnectivitySettings(storage_).LoadPolicy(&policy) == ESP_OK && WifiPolicy(policy) &&
         connectivity::EdgePowerAllowed(edge_settings_, power.external_power_present, power.battery_valid && !power.battery_absent, power.battery_percent);
     const auto wake = connectivity::PlanWake(edge_settings_, now, clock.utc_offset_seconds, edge_next_sync_at_, 0, allowed);

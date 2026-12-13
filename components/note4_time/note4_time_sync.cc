@@ -37,6 +37,7 @@ const char* SyncSourceName(SyncSource source) {
     switch (source) {
         case SyncSource::Rtc: return "rtc";
         case SyncSource::HttpsDate: return "https-date";
+        case SyncSource::Sntp: return "sntp";
         case SyncSource::Companion: return "companion";
         case SyncSource::Manual: return "manual";
         default: return "none";

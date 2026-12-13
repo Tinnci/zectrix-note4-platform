@@ -60,6 +60,10 @@ public:
     // durable. Only the foreground owner may calibrate, initialize or poll.
     esp_err_t SetLocalTime(const DateTime& value, int32_t utc_offset_seconds);
     esp_err_t SetUnixTime(int64_t unix_milliseconds, int32_t utc_offset_seconds);
+    // Applies an SNTP UTC timestamp using the stored NVS UTC offset if known,
+    // otherwise falling back to kDefaultUtcOffsetSeconds (UTC+8). Updates the
+    // system clock, PCF8563 RTC, and persisted NVS offset.
+    esp_err_t ApplySntpTime(int64_t unix_ms);
     bool RtcAvailable() const;
     esp_err_t ReadRtc(DateTime* value);
     esp_err_t StartRtcCountdown(uint8_t seconds);

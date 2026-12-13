@@ -110,6 +110,7 @@ private:
     [[noreturn]] void PowerOff();
 #if CONFIG_NOTE4_ENABLE_CONNECTIVITY
     void LoadEdgeConfiguration();
+    bool RunRecoverySyncWindow(bool scheduled_wake);
     bool RefreshEdgeOnWake();
     esp_err_t PresentEdgeCover();
     uint64_t NextWakeDelay();

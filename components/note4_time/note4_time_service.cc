@@ -157,6 +157,26 @@ esp_err_t TimeService::SetUnixTime(int64_t unix_milliseconds, int32_t utc_offset
     return result;
 }
 
+esp_err_t TimeService::ApplySntpTime(int64_t unix_ms) {
+    if (!storage_) return ESP_ERR_INVALID_STATE;
+    const int32_t offset = stored_offset_known_
+        ? stored_offset_seconds_
+        : (status_.utc_offset_known ? status_.utc_offset_seconds : kDefaultUtcOffsetSeconds);
+    const auto before = UnixSeconds();
+    const auto result = Calibrate(unix_ms, offset, true);
+    if (result == ESP_OK) {
+        sync_.source = SyncSource::Sntp;
+        sync_.result = SyncResult::Applied;
+        sync_.accepted_us = MonotonicMicroseconds();
+        sync_.correction_ms = before >= kFirstCalendarSecond - kMaximumUtcOffsetSeconds &&
+            before <= kLastCalendarSecond + kMaximumUtcOffsetSeconds ? unix_ms - before * 1000 : 0;
+    } else {
+        ++sync_.rejected;
+        sync_.result = result == ESP_ERR_INVALID_ARG ? SyncResult::Invalid : SyncResult::Failed;
+    }
+    return result;
+}
+
 int64_t TimeService::UnixSeconds() const { return static_cast<int64_t>(std::time(nullptr)); }
 
 SyncResult TimeService::ApplySample(const TimeSample& sample) {
