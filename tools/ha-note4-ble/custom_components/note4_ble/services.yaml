@@ -79,3 +79,120 @@ send_alert:
       default: true
       selector:
         boolean:
+
+set_status_pill:
+  name: Set Note4 Status Pill or Kitchen Timer
+  description: Push a dynamic 0x0105 status pill (e.g. washer remaining time, package arrived) or start a live countdown kitchen timer on Note4. Pass empty text and timer_seconds 0 to clear.
+  fields:
+    text:
+      name: Pill / Timer Label
+      description: Short UTF-8 badge label (max 36 bytes, e.g. "洗衣机 剩12分" or "焖饭").
+      default: ""
+      selector:
+        text:
+    inverted:
+      name: Inverted High-Contrast Pill
+      description: Render crisp white text on a solid black pill badge.
+      default: true
+      selector:
+        boolean:
+    icon_id:
+      name: Icon ID
+      description: Optional semantic icon (0=none, 1=timer, 2=appliance, 3=package, 4=climate, 5=bell).
+      default: 0
+      selector:
+        number:
+          min: 0
+          max: 5
+          mode: box
+    ttl_minutes:
+      name: TTL (Minutes)
+      description: Badge expiry in minutes (0 = no expiry; default 60).
+      default: 60
+      selector:
+        number:
+          min: 0
+          max: 10080
+          mode: box
+    timer_seconds:
+      name: Kitchen Timer Countdown (Seconds)
+      description: Optional live countdown duration in seconds (0 = static pill without timer).
+      default: 0
+      selector:
+        number:
+          min: 0
+          max: 86400
+          mode: box
+    chime_on_expire:
+      name: Chime When Timer Finishes
+      description: Play a warm triple bell chime on Note4's speaker when the countdown hits 00:00 (respects quiet hours 22:30-07:30).
+      default: true
+      selector:
+        boolean:
+
+play_chime:
+  name: Play Ambient Chime on Note4 Speaker
+  description: Trigger a synthesized low-power chime on Note4's ES8311 speaker over BLE (zero audio upload; respects quiet hours 22:30-07:30 unless overridden).
+  fields:
+    chime_id:
+      name: Chime Style
+      description: 1=Gentle Bell, 2=Rain Drop, 3=Timer Done, 4=Urgent Alert, 5=Soft Click.
+      default: 1
+      selector:
+        number:
+          min: 1
+          max: 5
+          mode: box
+    volume:
+      name: Volume (0-100)
+      default: 70
+      selector:
+        number:
+          min: 0
+          max: 100
+          mode: slider
+    ignore_quiet_hours:
+      name: Ignore Quiet Hours
+      description: Play even during 22:30-07:30 quiet hours or local mute.
+      default: false
+      selector:
+        boolean:
+
+speak:
+  name: Speak Short Voice Prompt on Note4 (BLE ADPCM)
+  description: Synthesize a short voice nudge via edge_tts, transcode to 8 kHz IMA-ADPCM (~4 KB/s, max 8 s), and stream over BLE directly to Note4's ES8311 speaker with zero Wi-Fi wakeup.
+  fields:
+    message:
+      name: Message
+      description: Short spoken phrase (ideal 1-6 seconds, e.g. "洗衣机洗好了，请记得晾衣服").
+      required: true
+      selector:
+        text:
+    voice:
+      name: Edge TTS Voice
+      default: "zh-CN-XiaoxiaoNeural"
+      selector:
+        text:
+    volume:
+      name: Volume (0-100)
+      default: 75
+      selector:
+        number:
+          min: 0
+          max: 100
+          mode: slider
+    ignore_quiet_hours:
+      name: Ignore Quiet Hours
+      default: false
+      selector:
+        boolean:
+
+set_audio_mute:
+  name: Set Note4 Speaker Mute
+  description: Mute or unmute Note4's built-in ambient speaker.
+  fields:
+    muted:
+      name: Muted
+      required: true
+      selector:
+        boolean:

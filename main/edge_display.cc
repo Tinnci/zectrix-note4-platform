@@ -40,6 +40,13 @@ uint64_t TerminalApp::NextWakeDelay() {
         storage_->GetUInt32(connectivity::kLowBatteryRecoveryKey, &low_batt_rec) == ESP_OK &&
         low_batt_rec == 1;
     auto calendar = app::SleepRefreshDelayUs(sleep_cover_style_, now_clock);
+    if (sleep_cover_style_ == app::SleepCoverStyle::Dashboard &&
+        connectivity_ != nullptr && connectivity_->HasHubPsk() && clock_valid) {
+        const uint64_t sticker_delay = app::StickerRefreshDelayUs(now_clock, timer_remaining_s_);
+        if (sticker_delay != 0 && (calendar == 0 || sticker_delay < calendar)) {
+            calendar = sticker_delay;
+        }
+    }
 #if CONFIG_NOTE4_ENABLE_BOOK_STORAGE
     if (edge_configuration_valid_ && edge_settings_.show_page && sleep_cover_style_ != app::SleepCoverStyle::Blank) {
         storage::BookFile file;

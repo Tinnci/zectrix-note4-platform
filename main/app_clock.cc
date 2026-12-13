@@ -170,6 +170,12 @@ private:
             a.power.battery_absent != b.power.battery_absent ||
             a.power.battery_percent != b.power.battery_percent) return true;
         if (a.has_alert != b.has_alert || a.alert_revision != b.alert_revision) return true;
+        if (a.has_pill != b.has_pill || a.pill_revision != b.pill_revision ||
+            a.pill.has_timer != b.pill.has_timer ||
+            (a.pill.timer_remaining_s / 15U) != (b.pill.timer_remaining_s / 15U) ||
+            std::strcmp(a.pill.text.data(), b.pill.text.data()) != 0) return true;
+        if (a.audio_muted != b.audio_muted ||
+            (a.panel_temp_deci_c / 10) != (b.panel_temp_deci_c / 10)) return true;
         if (a.has_weather != b.has_weather ||
             a.weather_code != b.weather_code ||
             a.weather_deci_celsius != b.weather_deci_celsius ||

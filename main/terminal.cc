@@ -8,6 +8,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_attr.h"
+#include "note4_audio_service.h"
 #include "note4_foreground_dispatch.h"
 #include "note4_input_service.h"
 #include "note4_language_setting.h"
@@ -86,6 +87,7 @@ void TerminalApp::PulseBeaconSync() {
             NOTE4_LOGW(kTag, "beacon_pulse_start_failed", "");
         }
     }
+    connectivity_->PulseButtonSyncBeacon(10000);
     NOTE4_LOGI(kTag, "beacon_sync_pulse", "card=%u",
                static_cast<unsigned>(ActiveCarouselCard()));
 #endif
@@ -115,6 +117,7 @@ void TerminalApp::Run() {
         return;
     }
     display_ = &platform_.Display();
+    audio_ = &platform_.Audio();
     input_ = &platform_.Input();
     power_ = &platform_.Power();
     time_ = &platform_.Time();
@@ -520,10 +523,15 @@ ControlResult TerminalApp::Wait(uint32_t duration_ms, bool confirm_returns) {
 #if CONFIG_NOTE4_ENABLE_CONNECTIVITY
 void TerminalApp::UpdateBeaconStatus() {
     if (!connectivity_ || !time_) return;
+    const auto now_clock = time_->Now();
     const bool clock_valid =
-        time_->Now().source != note4::time::ClockSource::Uptime &&
+        now_clock.source != note4::time::ClockSource::Uptime &&
         time_->Status().utc_offset_known;
     connectivity_->SetBeaconStatus(clock_valid, low_batt_recovery_);
+    const bool quiet = clock_valid &&
+        audio::IsQuietHours(now_clock.value.hour, now_clock.value.minute);
+    const bool muted = audio_ != nullptr && audio_->Muted();
+    connectivity_->SetUiBeaconTelemetry(ActiveCarouselCard(), muted, quiet, timer_active_);
 }
 
 bool TerminalApp::RunRecoverySyncWindow(bool scheduled_wake) {

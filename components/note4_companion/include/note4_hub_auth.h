@@ -11,13 +11,23 @@ namespace note4::companion {
 
 constexpr std::size_t kHubHmacMessageSize = 40;
 constexpr uint8_t kN4HabBeaconVersion = 1;
+constexpr uint8_t kN4HabBeaconVersionV2 = 2;
 constexpr std::size_t kN4HabBeaconServiceDataSize = 2 + kN4HabBeaconSize;
+constexpr std::size_t kN4HabBeaconV2ServiceDataSize = 2 + kN4HabBeaconV2Size;
 
 constexpr uint8_t kBeaconFlagUnpaired = 1U << 0;
 constexpr uint8_t kBeaconFlagClockInvalid = 1U << 1;
 constexpr uint8_t kBeaconFlagExternalPower = 1U << 2;
 constexpr uint8_t kBeaconFlagLowBattRecovery = 1U << 3;
 constexpr uint8_t kBeaconFlagHubPskProvisioned = 1U << 4;
+constexpr uint8_t kBeaconFlagCharging = 1U << 5;
+constexpr uint8_t kBeaconFlagChargeFull = 1U << 6;
+constexpr uint8_t kBeaconFlagButtonSync = 1U << 7;
+
+constexpr int16_t kBeaconPanelTempUnknown = -32768;
+constexpr uint8_t kBeaconCardMask = 0x07U;
+constexpr uint8_t kBeaconStateFlagAudioMuted = 1U << 3;
+constexpr uint8_t kBeaconStateFlagTimerActive = 1U << 4;
 
 struct N4HabBeacon {
     uint8_t version = kN4HabBeaconVersion;
@@ -25,8 +35,42 @@ struct N4HabBeacon {
     uint8_t battery_pct = 255;
     uint8_t todo_rev_lo = 0;
     uint8_t weather_rev_lo = 0;
-    uint8_t reserved = 0;
+    uint8_t reserved = 0;  // v2: alert_rev_lo
     uint32_t boot_nonce = 0;
+    // N4-HAB v2 passive telemetry fields (bytes 10..17 when version == 2):
+    uint16_t battery_mv = 0;
+    int16_t panel_temp_deci_c = kBeaconPanelTempUnknown;
+    uint8_t epd_refresh_cnt_lo = 0;
+    uint8_t wake_cnt_lo = 0;
+    uint8_t ui_state_flags = 0;  // bits 0..2: card, bit 3: audio_muted, bit 4: timer_active
+    uint8_t pill_rev_lo = 0;     // 0x0105 status pill/timer revision low byte
+};
+
+// Piggybacked HelloAck telemetry TLV (type = 7, 36 bytes LE).
+constexpr uint8_t kTelemetryTlvVersion = 1;
+constexpr uint8_t kTelemetryFlagExternal = 1U << 0;
+constexpr uint8_t kTelemetryFlagCharging = 1U << 1;
+constexpr uint8_t kTelemetryFlagChargeFull = 1U << 2;
+constexpr uint8_t kTelemetryFlagChargeFault = 1U << 3;
+constexpr uint8_t kTelemetryFlagAudioMuted = 1U << 4;
+constexpr uint8_t kTelemetryFlagQuietHours = 1U << 5;
+
+struct HelloAckTelemetry {
+    uint8_t version = kTelemetryTlvVersion;
+    uint8_t last_wake_reason = 0;
+    uint16_t battery_mv = 0;
+    int16_t panel_temp_deci_c = kBeaconPanelTempUnknown;
+    uint8_t battery_pct = 255;
+    uint8_t power_flags = 0;
+    uint32_t wake_count = 0;
+    uint32_t active_ms_total = 0;
+    uint32_t ble_conn_ms_total = 0;
+    uint32_t epd_energy_mj_total = 0;
+    uint16_t epd_full_count = 0;
+    uint16_t epd_partial_count = 0;
+    uint32_t audio_pa_ms_total = 0;
+    uint16_t free_heap_kb = 0;
+    uint16_t ble_mtu = 23;
 };
 
 inline void SecureZero(void* data, std::size_t size) {
@@ -424,19 +468,126 @@ inline bool EncodeN4HabBeaconServiceData(
 
 inline bool DecodeN4HabBeacon(const uint8_t* data, std::size_t size,
                               N4HabBeacon* out) {
-    if (data == nullptr || out == nullptr || size != kN4HabBeaconSize) {
+    if (data == nullptr || out == nullptr) return false;
+    if (size == kN4HabBeaconSize && data[0] == kN4HabBeaconVersion) {
+        N4HabBeacon decoded{};
+        decoded.version = data[0];
+        decoded.status_flags = data[1];
+        decoded.battery_pct = data[2];
+        decoded.todo_rev_lo = data[3];
+        decoded.weather_rev_lo = data[4];
+        decoded.reserved = data[5];
+        decoded.boot_nonce = hub_auth_detail::ReadLe32(data + 6);
+        *out = decoded;
+        return true;
+    }
+    if (size == kN4HabBeaconV2Size && data[0] == kN4HabBeaconVersionV2) {
+        N4HabBeacon decoded{};
+        decoded.version = data[0];
+        decoded.status_flags = data[1];
+        decoded.battery_pct = data[2];
+        decoded.todo_rev_lo = data[3];
+        decoded.weather_rev_lo = data[4];
+        decoded.reserved = data[5];  // alert_rev_lo
+        decoded.boot_nonce = hub_auth_detail::ReadLe32(data + 6);
+        decoded.battery_mv = static_cast<uint16_t>(
+            static_cast<uint16_t>(data[10]) | (static_cast<uint16_t>(data[11]) << 8U));
+        const uint16_t raw_temp = static_cast<uint16_t>(
+            static_cast<uint16_t>(data[12]) | (static_cast<uint16_t>(data[13]) << 8U));
+        decoded.panel_temp_deci_c = static_cast<int16_t>(raw_temp);
+        decoded.epd_refresh_cnt_lo = data[14];
+        decoded.wake_cnt_lo = data[15];
+        decoded.ui_state_flags = data[16];
+        decoded.pill_rev_lo = data[17];
+        *out = decoded;
+        return true;
+    }
+    return false;
+}
+
+inline bool EncodeN4HabBeaconV2(const N4HabBeacon& beacon,
+                                uint8_t out[kN4HabBeaconV2Size]) {
+    if (out == nullptr) return false;
+    out[0] = kN4HabBeaconVersionV2;
+    out[1] = beacon.status_flags;
+    out[2] = beacon.battery_pct <= 100 ? beacon.battery_pct : 255;
+    out[3] = beacon.todo_rev_lo;
+    out[4] = beacon.weather_rev_lo;
+    out[5] = beacon.reserved;  // alert_rev_lo
+    hub_auth_detail::WriteLe32(out + 6, beacon.boot_nonce);
+    out[10] = static_cast<uint8_t>(beacon.battery_mv & 0xffU);
+    out[11] = static_cast<uint8_t>((beacon.battery_mv >> 8U) & 0xffU);
+    const uint16_t raw_temp = static_cast<uint16_t>(beacon.panel_temp_deci_c);
+    out[12] = static_cast<uint8_t>(raw_temp & 0xffU);
+    out[13] = static_cast<uint8_t>((raw_temp >> 8U) & 0xffU);
+    out[14] = beacon.epd_refresh_cnt_lo;
+    out[15] = beacon.wake_cnt_lo;
+    out[16] = beacon.ui_state_flags;
+    out[17] = beacon.pill_rev_lo;
+    return true;
+}
+
+// Encodes NimBLE 16-bit Service Data value: 2-byte UUID (0xFC4E LE) + 18-byte v2 beacon.
+inline bool EncodeN4HabBeaconV2ServiceData(
+    const N4HabBeacon& beacon, uint8_t out[kN4HabBeaconV2ServiceDataSize]) {
+    if (out == nullptr) return false;
+    out[0] = static_cast<uint8_t>(kN4HabBeaconServiceUuid & 0xffU);
+    out[1] = static_cast<uint8_t>((kN4HabBeaconServiceUuid >> 8U) & 0xffU);
+    return EncodeN4HabBeaconV2(beacon, out + 2);
+}
+
+inline bool EncodeHelloAckTelemetry(
+    const HelloAckTelemetry& t, uint8_t out[kHelloAckTelemetryValueSize]) {
+    if (out == nullptr) return false;
+    const auto write16 = [](uint8_t* p, uint16_t v) {
+        p[0] = static_cast<uint8_t>(v & 0xffU);
+        p[1] = static_cast<uint8_t>((v >> 8U) & 0xffU);
+    };
+    out[0] = t.version;
+    out[1] = t.last_wake_reason;
+    write16(out + 2, t.battery_mv);
+    write16(out + 4, static_cast<uint16_t>(t.panel_temp_deci_c));
+    out[6] = t.battery_pct <= 100 ? t.battery_pct : 255;
+    out[7] = t.power_flags;
+    hub_auth_detail::WriteLe32(out + 8, t.wake_count);
+    hub_auth_detail::WriteLe32(out + 12, t.active_ms_total);
+    hub_auth_detail::WriteLe32(out + 16, t.ble_conn_ms_total);
+    hub_auth_detail::WriteLe32(out + 20, t.epd_energy_mj_total);
+    write16(out + 24, t.epd_full_count);
+    write16(out + 26, t.epd_partial_count);
+    hub_auth_detail::WriteLe32(out + 28, t.audio_pa_ms_total);
+    write16(out + 32, t.free_heap_kb);
+    write16(out + 34, t.ble_mtu);
+    return true;
+}
+
+inline bool DecodeHelloAckTelemetry(const uint8_t* data, std::size_t size,
+                                    HelloAckTelemetry* out) {
+    if (data == nullptr || out == nullptr || size != kHelloAckTelemetryValueSize) {
         return false;
     }
-    if (data[0] != kN4HabBeaconVersion) return false;
-    N4HabBeacon decoded{};
-    decoded.version = data[0];
-    decoded.status_flags = data[1];
-    decoded.battery_pct = data[2];
-    decoded.todo_rev_lo = data[3];
-    decoded.weather_rev_lo = data[4];
-    decoded.reserved = data[5];
-    decoded.boot_nonce = hub_auth_detail::ReadLe32(data + 6);
-    *out = decoded;
+    if (data[0] != kTelemetryTlvVersion) return false;
+    const auto read16 = [](const uint8_t* p) -> uint16_t {
+        return static_cast<uint16_t>(
+            static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8U));
+    };
+    HelloAckTelemetry t{};
+    t.version = data[0];
+    t.last_wake_reason = data[1];
+    t.battery_mv = read16(data + 2);
+    t.panel_temp_deci_c = static_cast<int16_t>(read16(data + 4));
+    t.battery_pct = data[6];
+    t.power_flags = data[7];
+    t.wake_count = hub_auth_detail::ReadLe32(data + 8);
+    t.active_ms_total = hub_auth_detail::ReadLe32(data + 12);
+    t.ble_conn_ms_total = hub_auth_detail::ReadLe32(data + 16);
+    t.epd_energy_mj_total = hub_auth_detail::ReadLe32(data + 20);
+    t.epd_full_count = read16(data + 24);
+    t.epd_partial_count = read16(data + 26);
+    t.audio_pa_ms_total = hub_auth_detail::ReadLe32(data + 28);
+    t.free_heap_kb = read16(data + 32);
+    t.ble_mtu = read16(data + 34);
+    *out = t;
     return true;
 }
 

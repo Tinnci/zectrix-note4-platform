@@ -153,6 +153,7 @@ private:
     note4::input::InputService* input_ = nullptr;
     note4::power::PowerService* power_ = nullptr;
     note4::display::DisplayService* display_ = nullptr;
+    note4::audio::AudioService* audio_ = nullptr;
     note4::time::TimeService* time_ = nullptr;
     note4::storage::StorageService* storage_ = nullptr;
     note4::system::SystemService* system_ = nullptr;
@@ -186,6 +187,8 @@ private:
     bool sleep_cover_saved_ = true;
     bool sleep_portrait_ = note4::app::kSleepPortraitDefault;
     bool language_saved_ = true;
+    bool timer_active_ = false;
+    uint32_t timer_remaining_s_ = 0;
     note4::power::PowerSnapshot power_snapshot_{};
     note4::ui::StatusBarState status_{};
     int64_t next_power_sample_us_ = 0;

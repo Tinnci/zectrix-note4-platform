@@ -72,6 +72,39 @@ uint64_t SleepRefreshDelayUs(SleepCoverStyle style, const time::ClockSnapshot& c
     return (86400 - elapsed + 60) * 1000000ULL;
 }
 
+uint64_t StickerRefreshDelayUs(const time::ClockSnapshot& clock, uint32_t timer_remaining_s) {
+    if (!CalendarForSleep(clock).valid || clock.value.second < 0 || clock.value.second > 59) {
+        return timer_remaining_s > 0 ? static_cast<uint64_t>(timer_remaining_s) * 1000000ULL : 0;
+    }
+    const int hour = clock.value.hour;
+    const int minute = clock.value.minute;
+    const int second = clock.value.second;
+    const int mins_of_day = hour * 60 + minute;
+
+    uint64_t delay_s = 60;
+    if (mins_of_day >= (22 * 60 + 30) || mins_of_day < (7 * 60 + 30)) {
+        // Quiet hours: hourly wake on the next hour (or at 07:30 wake boundary).
+        if (hour == 7 && minute < 30) {
+            delay_s = static_cast<uint64_t>((30 - minute) * 60 - second);
+        } else {
+            delay_s = static_cast<uint64_t>((60 - minute) * 60 - second);
+        }
+    } else if ((mins_of_day >= (7 * 60 + 30) && mins_of_day < (9 * 60 + 30)) ||
+               (mins_of_day >= (17 * 60 + 30) && mins_of_day < (22 * 60 + 30))) {
+        // Peak kitchen hours: 1-minute tick cadence.
+        delay_s = static_cast<uint64_t>(60 - second);
+    } else {
+        // Midday: 5-minute tick cadence to cut E-Ink transitions by 5x.
+        const int rem_min = 5 - (minute % 5);
+        delay_s = static_cast<uint64_t>(rem_min * 60 - second);
+    }
+    if (delay_s < 5) delay_s = 60;
+    if (timer_remaining_s > 0 && timer_remaining_s < delay_s) {
+        delay_s = timer_remaining_s;
+    }
+    return delay_s * 1000000ULL;
+}
+
 sdk::Status SleepCoverController::Start(SleepCoverStyle selected) {
     if (scenes_.depth()) return sdk::Status::InvalidState;
     const auto result = scenes_.Start(0);

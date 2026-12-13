@@ -12,6 +12,7 @@
 
 #include "esp_mac.h"
 #include "esp_random.h"
+#include "esp_system.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -19,18 +20,21 @@
 #include "note4_log_event.h"
 #include "sdkconfig.h"
 
+#include "note4_alert_sync.h"
 #include "note4_ble_link.h"
 #include "note4_connectivity_settings.h"
 #include "note4_companion_identity.h"
 #include "note4_companion_protocol.h"
 #include "note4_clock_sync.h"
 #include "note4_hub_auth.h"
+#include "note4_status_pill_sync.h"
 #include "note4_todo_sync.h"
 #include "note4_weather_sync.h"
 #include "note4_enrollment_publisher.h"
 #include "note4_nfc_service.h"
 #include "note4_pairing_bootstrap.h"
 #include "note4_power_service.h"
+#include "note4_power_telemetry.h"
 #include "note4_storage_service.h"
 #include "note4_sync_session.h"
 #if CONFIG_NOTE4_ENABLE_WIFI
@@ -216,8 +220,40 @@ struct ConnectivityService::Impl : PhoneResourceSender, companion::SyncStore,
     std::atomic<bool> beacon_clock_valid{false};
     std::atomic<bool> beacon_low_batt_recovery{false};
     std::atomic<bool> beacon_external_power{false};
+    std::atomic<bool> beacon_charging{false};
+    std::atomic<bool> beacon_charge_full{false};
+    std::atomic<bool> beacon_charge_fault{false};
     std::atomic<uint8_t> beacon_battery_pct{255};
+    std::atomic<uint16_t> beacon_battery_mv{0};
+    std::atomic<uint8_t> beacon_active_card{0};
+    std::atomic<bool> beacon_audio_muted{false};
+    std::atomic<bool> beacon_quiet_hours{false};
+    std::atomic<bool> beacon_timer_active{false};
+    std::atomic<uint32_t> button_sync_deadline_ms{0};
     uint32_t clock_sample_session_id = 0;
+
+    // Staging state for BLE kStream IMA-ADPCM audio clips (protected by resource_mutex).
+    struct AudioStreamStaging {
+        bool active = false;
+        uint32_t session_id = 0;
+        uint16_t stream_id = 0;
+        uint8_t volume = 70;
+        bool ignore_quiet_hours = false;
+        uint32_t total_bytes = 0;
+        uint32_t received_bytes = 0;
+        uint32_t expected_crc32 = 0;
+        std::unique_ptr<uint8_t[]> buffer;
+        void Reset() {
+            active = false;
+            session_id = 0;
+            stream_id = 0;
+            total_bytes = 0;
+            received_bytes = 0;
+            expected_crc32 = 0;
+            buffer.reset();
+        }
+    } audio_stream;
+    ConnectivityService::AudioCommand pending_audio_command{};
 
     ~Impl() override {
         companion::SecureZero(hub_psk.data(), hub_psk.size());
@@ -402,9 +438,18 @@ struct ConnectivityService::Impl : PhoneResourceSender, companion::SyncStore,
     }
 
     uint32_t NextSessionWakeMs() const {
-        if (bootstrap == nullptr || nfc_service == nullptr) return UINT32_MAX;
-        return enrollment_publisher.NextWakeMs(*bootstrap,
-            bootstrap_clock.MonotonicMilliseconds(), nfc_service->Snapshot().field_present);
+        uint32_t wake = UINT32_MAX;
+        if (bootstrap != nullptr && nfc_service != nullptr) {
+            wake = enrollment_publisher.NextWakeMs(*bootstrap,
+                bootstrap_clock.MonotonicMilliseconds(), nfc_service->Snapshot().field_present);
+        }
+        const uint32_t sync_deadline = button_sync_deadline_ms.load(std::memory_order_acquire);
+        if (sync_deadline != 0) {
+            const uint32_t now_ms = MonotonicMilliseconds();
+            const uint32_t rem = DeadlineReached(now_ms, sync_deadline) ? 1U : (sync_deadline - now_ms);
+            wake = std::min(wake, rem);
+        }
+        return wake;
     }
 
     struct HelloAckDecision {
@@ -851,8 +896,11 @@ struct ConnectivityService::Impl : PhoneResourceSender, companion::SyncStore,
 
     companion::N4HabBeacon BuildBeaconLocked() const {
         companion::N4HabBeacon beacon{};
-        beacon.version = companion::kN4HabBeaconVersion;
+        beacon.version = companion::kN4HabBeaconVersionV2;
         const bool psk = hub_psk_valid.load(std::memory_order_acquire);
+        const uint32_t sync_deadline = button_sync_deadline_ms.load(std::memory_order_acquire);
+        const bool button_sync = sync_deadline != 0 &&
+            !DeadlineReached(MonotonicMilliseconds(), sync_deadline);
         uint8_t flags = 0;
         if (!stored_companion_id_valid && !psk) {
             flags |= companion::kBeaconFlagUnpaired;
@@ -869,10 +917,22 @@ struct ConnectivityService::Impl : PhoneResourceSender, companion::SyncStore,
         if (psk) {
             flags |= companion::kBeaconFlagHubPskProvisioned;
         }
+        if (beacon_charging.load(std::memory_order_acquire)) {
+            flags |= companion::kBeaconFlagCharging;
+        }
+        if (beacon_charge_full.load(std::memory_order_acquire)) {
+            flags |= companion::kBeaconFlagChargeFull;
+        }
+        if (button_sync) {
+            flags |= companion::kBeaconFlagButtonSync;
+        }
         beacon.status_flags = flags;
         beacon.battery_pct = beacon_battery_pct.load(std::memory_order_acquire);
+        beacon.battery_mv = beacon_battery_mv.load(std::memory_order_acquire);
         beacon.todo_rev_lo = 0;
         beacon.weather_rev_lo = 0;
+        beacon.reserved = 0;  // alert_rev_lo
+        beacon.pill_rev_lo = 0;
         if (sync_engine.IsInitialized()) {
             const auto cursors = sync_engine.Cursors();
             for (std::size_t i = 0; i < cursors.count; ++i) {
@@ -883,12 +943,61 @@ struct ConnectivityService::Impl : PhoneResourceSender, companion::SyncStore,
                 } else if (entry.key == companion::kWeatherSyncKey) {
                     beacon.weather_rev_lo =
                         static_cast<uint8_t>(entry.inbound_applied & 0xffU);
+                } else if (entry.key == companion::kAlertSyncKey) {
+                    beacon.reserved =
+                        static_cast<uint8_t>(entry.inbound_applied & 0xffU);
+                } else if (entry.key == companion::kStatusPillSyncKey) {
+                    beacon.pill_rev_lo =
+                        static_cast<uint8_t>(entry.inbound_applied & 0xffU);
                 }
             }
         }
-        beacon.reserved = 0;
+        const auto telemetry = power::ReadPowerTelemetry(MonotonicMilliseconds());
+        beacon.panel_temp_deci_c = telemetry.panel_temp_deci_c;
+        beacon.epd_refresh_cnt_lo = static_cast<uint8_t>(
+            (static_cast<uint32_t>(telemetry.epd_full_count) +
+             static_cast<uint32_t>(telemetry.epd_partial_count)) & 0xffU);
+        beacon.wake_cnt_lo = static_cast<uint8_t>(telemetry.wake_count & 0xffU);
+        uint8_t ui_flags = beacon_active_card.load(std::memory_order_acquire) &
+                           companion::kBeaconCardMask;
+        if (beacon_audio_muted.load(std::memory_order_acquire)) {
+            ui_flags |= companion::kBeaconStateFlagAudioMuted;
+        }
+        if (beacon_timer_active.load(std::memory_order_acquire)) {
+            ui_flags |= companion::kBeaconStateFlagTimerActive;
+        }
+        beacon.ui_state_flags = ui_flags;
         beacon.boot_nonce = 0;
         return beacon;
+    }
+
+    companion::HelloAckTelemetry BuildHelloAckTelemetry(uint16_t ble_mtu) const {
+        const auto pt = power::ReadPowerTelemetry(MonotonicMilliseconds());
+        companion::HelloAckTelemetry t{};
+        t.version = companion::kTelemetryTlvVersion;
+        t.last_wake_reason = static_cast<uint8_t>(pt.last_wake_reason);
+        t.battery_mv = beacon_battery_mv.load(std::memory_order_acquire);
+        t.panel_temp_deci_c = pt.panel_temp_deci_c;
+        t.battery_pct = beacon_battery_pct.load(std::memory_order_acquire);
+        uint8_t flags = 0;
+        if (beacon_external_power.load(std::memory_order_acquire)) flags |= companion::kTelemetryFlagExternal;
+        if (beacon_charging.load(std::memory_order_acquire)) flags |= companion::kTelemetryFlagCharging;
+        if (beacon_charge_full.load(std::memory_order_acquire)) flags |= companion::kTelemetryFlagChargeFull;
+        if (beacon_charge_fault.load(std::memory_order_acquire)) flags |= companion::kTelemetryFlagChargeFault;
+        if (beacon_audio_muted.load(std::memory_order_acquire)) flags |= companion::kTelemetryFlagAudioMuted;
+        if (beacon_quiet_hours.load(std::memory_order_acquire)) flags |= companion::kTelemetryFlagQuietHours;
+        t.power_flags = flags;
+        t.wake_count = pt.wake_count;
+        t.active_ms_total = pt.active_ms_total;
+        t.ble_conn_ms_total = pt.ble_conn_ms_total;
+        t.epd_energy_mj_total = pt.epd_energy_mj_total;
+        t.epd_full_count = pt.epd_full_count;
+        t.epd_partial_count = pt.epd_partial_count;
+        t.audio_pa_ms_total = pt.audio_pa_ms_total;
+        t.free_heap_kb = static_cast<uint16_t>(
+            std::min<uint32_t>(esp_get_free_internal_heap_size() / 1024U, 65535U));
+        t.ble_mtu = ble_mtu;
+        return t;
     }
 
     void RefreshBeaconStateLocked(bool rotate_nonce = false) {
@@ -1049,6 +1158,225 @@ struct ConnectivityService::Impl : PhoneResourceSender, companion::SyncStore,
         return consumed;
     }
 
+    void SendSimpleReply(uint32_t session_id, companion::MessageClass msg_class,
+                         uint16_t msg_type, uint32_t request_id, uint32_t sequence,
+                         const uint8_t* payload, std::size_t payload_size) {
+        std::array<uint8_t, companion::kFrameHeaderSize + 16> frame_buf{};
+        if (payload_size > 16) return;
+        std::size_t frame_size = 0;
+        companion::FrameHeader h{};
+        h.message_class = msg_class;
+        h.flags = companion::kResponse;
+        h.message_type = msg_type;
+        h.request_id = request_id;
+        h.sequence = sequence;
+        if (companion::EncodeFrame(h, payload, payload_size, frame_buf.data(),
+                                   frame_buf.size(), &frame_size) ==
+            companion::ProtocolStatus::kOk) {
+            ble.SendForSession(session_id, frame_buf.data(), frame_size);
+        }
+    }
+
+    bool ProcessAudioCommandFrame(uint32_t session_id, const companion::FrameView& frame) {
+        if (frame.header.message_class != companion::MessageClass::kCommand ||
+            (frame.header.flags & companion::kResponse) != 0) {
+            return false;
+        }
+        if (!peer_authorized.load(std::memory_order_acquire) ||
+            peer_authorized_session_id.load(std::memory_order_acquire) != session_id) {
+            return false;
+        }
+        if (frame.header.message_type == companion::kCommandPlayChimeMessageType) {
+            if (frame.payload_size != 4 || frame.payload[0] != 1) return false;
+            const uint8_t chime_id = frame.payload[1];
+            const uint8_t volume = std::min<uint8_t>(frame.payload[2], 100);
+            const bool ignore_quiet = (frame.payload[3] & 1U) != 0U;
+            const bool blocked =
+                !ignore_quiet &&
+                (beacon_audio_muted.load(std::memory_order_acquire) ||
+                 beacon_quiet_hours.load(std::memory_order_acquire));
+            uint8_t status = 0;
+            if (blocked) {
+                status = 1;  // muted or quiet hours
+            } else if (resource_mutex != nullptr) {
+                SemaphoreGuard guard(resource_mutex);
+                if (pending_audio_command.kind != ConnectivityService::AudioCommand::Kind::kNone) {
+                    status = 2;  // busy
+                } else {
+                    pending_audio_command = {};
+                    pending_audio_command.kind = ConnectivityService::AudioCommand::Kind::kPlayChime;
+                    pending_audio_command.chime_id = chime_id;
+                    pending_audio_command.volume = volume;
+                    pending_audio_command.ignore_quiet_hours = ignore_quiet;
+                }
+            } else {
+                status = 3;
+            }
+            SendSimpleReply(session_id, companion::MessageClass::kCommand,
+                            companion::kCommandPlayChimeMessageType,
+                            frame.header.request_id, frame.header.sequence, &status, 1);
+            return true;
+        }
+        if (frame.header.message_type == companion::kCommandAudioMuteMessageType) {
+            if (frame.payload_size != 2 || frame.payload[0] != 1 || frame.payload[1] > 1) {
+                return false;
+            }
+            const bool muted = frame.payload[1] != 0;
+            beacon_audio_muted.store(muted, std::memory_order_release);
+            if (resource_mutex != nullptr) {
+                SemaphoreGuard guard(resource_mutex);
+                pending_audio_command = {};
+                pending_audio_command.kind = ConnectivityService::AudioCommand::Kind::kSetMute;
+                pending_audio_command.muted = muted;
+                RefreshBeaconStateLocked(false);
+            }
+            const uint8_t status = 0;
+            SendSimpleReply(session_id, companion::MessageClass::kCommand,
+                            companion::kCommandAudioMuteMessageType,
+                            frame.header.request_id, frame.header.sequence, &status, 1);
+            return true;
+        }
+        return false;
+    }
+
+    bool ProcessAudioStreamFrame(uint32_t session_id, const companion::FrameView& frame) {
+        if (frame.header.message_class != companion::MessageClass::kStream ||
+            (frame.header.flags & companion::kResponse) != 0) {
+            return false;
+        }
+        if (!peer_authorized.load(std::memory_order_acquire) ||
+            peer_authorized_session_id.load(std::memory_order_acquire) != session_id ||
+            resource_mutex == nullptr) {
+            return false;
+        }
+        const auto read16 = [](const uint8_t* p) -> uint16_t {
+            return static_cast<uint16_t>(static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8U));
+        };
+        const auto read32 = [](const uint8_t* p) -> uint32_t {
+            return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8U) |
+                   (static_cast<uint32_t>(p[2]) << 16U) | (static_cast<uint32_t>(p[3]) << 24U);
+        };
+        auto send_ack = [&](uint16_t stream_id, uint8_t status, uint32_t received) {
+            uint8_t ack[7]{};
+            ack[0] = static_cast<uint8_t>(stream_id & 0xffU);
+            ack[1] = static_cast<uint8_t>((stream_id >> 8U) & 0xffU);
+            ack[2] = status;
+            ack[3] = static_cast<uint8_t>(received & 0xffU);
+            ack[4] = static_cast<uint8_t>((received >> 8U) & 0xffU);
+            ack[5] = static_cast<uint8_t>((received >> 16U) & 0xffU);
+            ack[6] = static_cast<uint8_t>((received >> 24U) & 0xffU);
+            SendSimpleReply(session_id, companion::MessageClass::kStream,
+                            companion::kStreamAudioAckMessageType,
+                            frame.header.request_id, frame.header.sequence, ack, sizeof(ack));
+        };
+
+        if (frame.header.message_type == companion::kStreamAudioBeginMessageType) {
+            if (frame.payload_size != 14 || frame.payload[0] != 1) return false;
+            const uint8_t codec = frame.payload[1];
+            const uint8_t volume = std::min<uint8_t>(frame.payload[2], 100);
+            const bool ignore_quiet = (frame.payload[3] & 1U) != 0U;
+            const uint16_t stream_id = read16(frame.payload + 4);
+            const uint32_t total_bytes = read32(frame.payload + 6);
+            const uint32_t crc = read32(frame.payload + 10);
+            if (codec != companion::kAudioStreamCodecImaAdpcm8k ||
+                total_bytes == 0 || total_bytes > companion::kMaxAudioStreamBytes) {
+                send_ack(stream_id, 3, 0);  // too_large / unsupported
+                return true;
+            }
+            const bool blocked =
+                !ignore_quiet &&
+                (beacon_audio_muted.load(std::memory_order_acquire) ||
+                 beacon_quiet_hours.load(std::memory_order_acquire));
+            if (blocked) {
+                send_ack(stream_id, 1, 0);  // muted or quiet hours
+                return true;
+            }
+            std::unique_ptr<uint8_t[]> buf(new (std::nothrow) uint8_t[total_bytes]);
+            if (!buf) {
+                send_ack(stream_id, 2, 0);  // out of memory / busy
+                return true;
+            }
+            SemaphoreGuard guard(resource_mutex);
+            audio_stream.Reset();
+            audio_stream.active = true;
+            audio_stream.session_id = session_id;
+            audio_stream.stream_id = stream_id;
+            audio_stream.volume = volume;
+            audio_stream.ignore_quiet_hours = ignore_quiet;
+            audio_stream.total_bytes = total_bytes;
+            audio_stream.received_bytes = 0;
+            audio_stream.expected_crc32 = crc;
+            audio_stream.buffer = std::move(buf);
+            send_ack(stream_id, 0, 0);
+            return true;
+        }
+        if (frame.header.message_type == companion::kStreamAudioChunkMessageType) {
+            if (frame.payload_size <= 6) return false;
+            const uint16_t stream_id = read16(frame.payload);
+            const uint32_t offset = read32(frame.payload + 2);
+            const std::size_t chunk_len = frame.payload_size - 6;
+            uint8_t status = 0;
+            uint32_t received = 0;
+            {
+                SemaphoreGuard guard(resource_mutex);
+                if (!audio_stream.active || audio_stream.session_id != session_id ||
+                    audio_stream.stream_id != stream_id || !audio_stream.buffer) {
+                    status = 5;  // no active stream
+                } else if (offset != audio_stream.received_bytes ||
+                           chunk_len > audio_stream.total_bytes - audio_stream.received_bytes) {
+                    status = 6;  // out of order / overflow
+                    received = audio_stream.received_bytes;
+                } else {
+                    std::memcpy(audio_stream.buffer.get() + offset,
+                                frame.payload + 6, chunk_len);
+                    audio_stream.received_bytes += static_cast<uint32_t>(chunk_len);
+                    received = audio_stream.received_bytes;
+                }
+            }
+            if ((frame.header.flags & companion::kAckRequested) != 0 || status != 0) {
+                send_ack(stream_id, status, received);
+            }
+            return true;
+        }
+        if (frame.header.message_type == companion::kStreamAudioEndMessageType) {
+            if (frame.payload_size != 6) return false;
+            const uint16_t stream_id = read16(frame.payload);
+            const uint32_t end_crc = read32(frame.payload + 2);
+            uint8_t status = 0;
+            uint32_t received = 0;
+            {
+                SemaphoreGuard guard(resource_mutex);
+                if (!audio_stream.active || audio_stream.session_id != session_id ||
+                    audio_stream.stream_id != stream_id || !audio_stream.buffer) {
+                    status = 5;
+                } else {
+                    received = audio_stream.received_bytes;
+                    const uint32_t computed_crc =
+                        companion::Crc32(audio_stream.buffer.get(), received);
+                    if (received != audio_stream.total_bytes ||
+                        computed_crc != audio_stream.expected_crc32 ||
+                        computed_crc != end_crc) {
+                        status = 4;  // bad crc / length
+                        audio_stream.Reset();
+                    } else {
+                        pending_audio_command = {};
+                        pending_audio_command.kind =
+                            ConnectivityService::AudioCommand::Kind::kPlayAdpcm;
+                        pending_audio_command.volume = audio_stream.volume;
+                        pending_audio_command.ignore_quiet_hours =
+                            audio_stream.ignore_quiet_hours;
+                        pending_audio_command.adpcm_data = std::move(audio_stream.buffer);
+                        pending_audio_command.adpcm_size = received;
+                        audio_stream.Reset();
+                    }
+                }
+            }
+            send_ack(stream_id, status, received);
+            return true;
+        }
+        return false;
+    }
+
     bool ProcessSyncFrame(uint32_t session_id, const companion::FrameView& frame) {
         SemaphoreGuard guard(resource_mutex);
         bool consumed = false;
@@ -1069,6 +1397,14 @@ struct ConnectivityService::Impl : PhoneResourceSender, companion::SyncStore,
         uint32_t unbonded_session_deadline_ms = 0;
         while (!self->stop_session_task.load()) {
             self->ProcessPendingCommands();
+            // Clear expired button-sync high-frequency burst flag automatically.
+            const uint32_t sync_deadline =
+                self->button_sync_deadline_ms.load(std::memory_order_acquire);
+            if (sync_deadline != 0 &&
+                DeadlineReached(MonotonicMilliseconds(), sync_deadline)) {
+                self->button_sync_deadline_ms.store(0, std::memory_order_release);
+                self->RefreshBeaconState(false);
+            }
             self->ble.ProcessAdvertiseRequest();
             self->PollNfcFieldAndOpenPairing();
             self->MaybeRefreshNfcEnrollment();
@@ -1077,6 +1413,10 @@ struct ConnectivityService::Impl : PhoneResourceSender, companion::SyncStore,
             if (link.session_id != self->protocol_session_id.load()) {
                 self->protocol_session_id.store(link.session_id);
                 self->protocol_negotiated_local.store(false);
+                if (self->resource_mutex != nullptr) {
+                    SemaphoreGuard guard(self->resource_mutex);
+                    self->audio_stream.Reset();
+                }
                 self->ResourceSessionChanged();
             }
             self->ResetSessionPeerAuthorizedIfNeeded(link.session_id);
@@ -1146,7 +1486,9 @@ struct ConnectivityService::Impl : PhoneResourceSender, companion::SyncStore,
                 const bool consumed =
                     decoded == companion::ProtocolStatus::kOk &&
                     (self->ProcessSyncFrame(received_session_id, frame) ||
-                     self->ProcessResourceResponse(received_session_id, frame));
+                     self->ProcessResourceResponse(received_session_id, frame) ||
+                     self->ProcessAudioCommandFrame(received_session_id, frame) ||
+                     self->ProcessAudioStreamFrame(received_session_id, frame));
                 self->ble.ReleaseReceivedFrame();
                 if (!consumed) {
                     NOTE4_LOGW(kTag, "protocol_frame_rejected",
@@ -1207,7 +1549,8 @@ struct ConnectivityService::Impl : PhoneResourceSender, companion::SyncStore,
                 decision.error_reason, status_value.data(),
                 status_value.size(), &status_size);
 
-            std::array<uint8_t, 8 + 4 + companion::kSyncCursorValueSize> payload{};
+            std::array<uint8_t, 8 + 4 + companion::kSyncCursorValueSize +
+                                    4 + companion::kHelloAckTelemetryValueSize> payload{};
             companion::TlvWriter writer(payload.data(), payload.size());
             writer.Add(companion::kRequiredFieldBit | companion::kHelloAckStatusType,
                        status_value.data(), status_size);
@@ -1220,6 +1563,13 @@ struct ConnectivityService::Impl : PhoneResourceSender, companion::SyncStore,
                 }
                 writer.Add(companion::kRequiredFieldBit | companion::kHelloSyncCursorsType,
                            cursors.data(), cursor_size);
+                const auto telemetry = self->BuildHelloAckTelemetry(link.mtu);
+                std::array<uint8_t, companion::kHelloAckTelemetryValueSize> telemetry_buf{};
+                if (companion::EncodeHelloAckTelemetry(telemetry, telemetry_buf.data())) {
+                    // Optional (non-required) TLV: older peers safely ignore it.
+                    writer.Add(companion::kHelloAckTelemetryType,
+                               telemetry_buf.data(), telemetry_buf.size());
+                }
             }
             std::array<uint8_t, companion::kFrameHeaderSize + payload.size()> response{};
             std::size_t response_size = 0;
@@ -1239,6 +1589,9 @@ struct ConnectivityService::Impl : PhoneResourceSender, companion::SyncStore,
                                          response_size) ==
                     companion::LinkResult::kOk) {
                 self->protocol_negotiated_local.store(decision.status == companion::kHelloAckStatusOk);
+                if (decision.status == companion::kHelloAckStatusOk && decision.peer_authorized) {
+                    self->button_sync_deadline_ms.store(0, std::memory_order_release);
+                }
                 if (decision.status == companion::kHelloAckStatusOk && decision.peer_authorized && decision.has_clock) {
                     SemaphoreGuard guard(self->resource_mutex);
                     self->ble.WithCurrentTransportSession(received_session_id, [&]() {

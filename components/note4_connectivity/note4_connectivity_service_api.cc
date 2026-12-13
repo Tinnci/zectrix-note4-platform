@@ -93,15 +93,17 @@ void ConnectivityService::UpdatePower(
     const power::PowerSnapshot& power, companion::ProductPowerState state) {
     if (impl_ == nullptr) return;
     impl_->beacon_external_power.store(power.external_power_present, std::memory_order_release);
-    const uint8_t pct = (power.battery_valid && !power.battery_absent)
-        ? std::min<uint8_t>(power.battery_percent, 100)
-        : 255;
+    impl_->beacon_charging.store(power.charging, std::memory_order_release);
+    impl_->beacon_charge_full.store(power.charge_full, std::memory_order_release);
+    impl_->beacon_charge_fault.store(power.charge_fault, std::memory_order_release);
+    const bool valid = power.battery_valid && !power.battery_absent;
+    const uint8_t pct = valid ? std::min<uint8_t>(power.battery_percent, 100) : 255;
     impl_->beacon_battery_pct.store(pct, std::memory_order_release);
+    impl_->beacon_battery_mv.store(valid ? power.battery_mv : 0, std::memory_order_release);
     if (impl_->resource_mutex != nullptr) {
         SemaphoreGuard guard(impl_->resource_mutex);
         impl_->resource_conditions.external_power = power.external_power_present;
-        impl_->resource_conditions.battery_percent = power.battery_valid && !power.battery_absent
-            ? power.battery_percent : 0;
+        impl_->resource_conditions.battery_percent = valid ? power.battery_percent : 0;
         impl_->resource_conditions.power_state = state;
         impl_->RefreshBeaconStateLocked(false);
     } else {
@@ -119,6 +121,46 @@ void ConnectivityService::SetBeaconStatus(bool clock_valid, bool low_batt_recove
     if (prev_clock != clock_valid || prev_recovery != low_batt_recovery) {
         impl_->RefreshBeaconState(false);
     }
+}
+
+void ConnectivityService::SetUiBeaconTelemetry(uint8_t active_card, bool audio_muted,
+                                               bool quiet_hours_active, bool timer_active) {
+    if (impl_ == nullptr) return;
+    const uint8_t prev_card =
+        impl_->beacon_active_card.exchange(active_card, std::memory_order_acq_rel);
+    const bool prev_muted =
+        impl_->beacon_audio_muted.exchange(audio_muted, std::memory_order_acq_rel);
+    const bool prev_quiet =
+        impl_->beacon_quiet_hours.exchange(quiet_hours_active, std::memory_order_acq_rel);
+    const bool prev_timer =
+        impl_->beacon_timer_active.exchange(timer_active, std::memory_order_acq_rel);
+    if (prev_card != active_card || prev_muted != audio_muted ||
+        prev_quiet != quiet_hours_active || prev_timer != timer_active) {
+        impl_->RefreshBeaconState(false);
+    }
+}
+
+void ConnectivityService::PulseButtonSyncBeacon(uint32_t duration_ms) {
+    if (impl_ == nullptr) return;
+    const uint32_t clamped = std::clamp<uint32_t>(duration_ms, 1000, 30000);
+    uint32_t deadline = Impl::MonotonicMilliseconds() + clamped;
+    if (deadline == 0) deadline = 1;
+    impl_->button_sync_deadline_ms.store(deadline, std::memory_order_release);
+    impl_->RefreshBeaconState(false);
+    impl_->ble.WakeSessionWaiter();
+}
+
+bool ConnectivityService::TakeAudioCommand(AudioCommand* command) {
+    if (impl_ == nullptr || command == nullptr || impl_->resource_mutex == nullptr) {
+        return false;
+    }
+    SemaphoreGuard guard(impl_->resource_mutex);
+    if (impl_->pending_audio_command.kind == AudioCommand::Kind::kNone) {
+        return false;
+    }
+    *command = std::move(impl_->pending_audio_command);
+    impl_->pending_audio_command = {};
+    return true;
 }
 
 ConnectivityResult ConnectivityService::SetHubPsk(

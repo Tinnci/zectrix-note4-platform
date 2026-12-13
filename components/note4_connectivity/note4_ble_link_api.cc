@@ -71,6 +71,7 @@ bool BleLink::ReadSnapshot(BleSnapshot* output, bool wait) const {
     snapshot.notifications_enabled = impl_->subscribed;
     snapshot.data_active = impl_->state == BleState::kTransportReady &&
         (impl_->transmit_active || impl_->received_count != 0);
+    snapshot.mtu = impl_->negotiated_mtu;
     return true;
 }
 
@@ -185,7 +186,14 @@ void BleLink::SetBeaconPayload(const companion::N4HabBeacon& beacon,
             impl_->beacon_template.status_flags != beacon.status_flags ||
             impl_->beacon_template.battery_pct != beacon.battery_pct ||
             impl_->beacon_template.todo_rev_lo != beacon.todo_rev_lo ||
-            impl_->beacon_template.weather_rev_lo != beacon.weather_rev_lo;
+            impl_->beacon_template.weather_rev_lo != beacon.weather_rev_lo ||
+            impl_->beacon_template.reserved != beacon.reserved ||
+            impl_->beacon_template.battery_mv != beacon.battery_mv ||
+            impl_->beacon_template.panel_temp_deci_c != beacon.panel_temp_deci_c ||
+            impl_->beacon_template.epd_refresh_cnt_lo != beacon.epd_refresh_cnt_lo ||
+            impl_->beacon_template.wake_cnt_lo != beacon.wake_cnt_lo ||
+            impl_->beacon_template.ui_state_flags != beacon.ui_state_flags ||
+            impl_->beacon_template.pill_rev_lo != beacon.pill_rev_lo;
         impl_->beacon_template = beacon;
         impl_->beacon_template.boot_nonce = 0;
         if (rotate_nonce) {

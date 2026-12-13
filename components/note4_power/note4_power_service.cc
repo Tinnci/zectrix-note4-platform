@@ -1,4 +1,5 @@
 #include "note4_power_service.h"
+#include "note4_power_telemetry.h"
 
 #include <cstdlib>
 #include <new>
@@ -16,8 +17,11 @@ namespace { RTC_DATA_ATTR bool scheduled_sleep = false; }
 
 esp_err_t PowerService::Attach(Note4Board& board, PowerService** out_service) {
     if (out_service == nullptr) return ESP_ERR_INVALID_ARG;
-    *out_service = new (std::nothrow) PowerService(board);
-    return *out_service == nullptr ? ESP_ERR_NO_MEM : ESP_OK;
+    auto* created = new (std::nothrow) PowerService(board);
+    if (created == nullptr) return ESP_ERR_NO_MEM;
+    RecordBootWake(created->GetWakeReason());
+    *out_service = created;
+    return ESP_OK;
 }
 
 PowerService::~PowerService() = default;
@@ -41,15 +45,17 @@ PowerSnapshot PowerService::ReadSnapshot() const {
 }
 
 WakeReason PowerService::GetWakeReason() const {
-    switch (esp_sleep_get_wakeup_cause()) {
-        case ESP_SLEEP_WAKEUP_UNDEFINED: return WakeReason::PowerOn;
-        case ESP_SLEEP_WAKEUP_EXT0:
-        case ESP_SLEEP_WAKEUP_EXT1: return WakeReason::ExternalPin;
-        case ESP_SLEEP_WAKEUP_TIMER: return WakeReason::Timer;
-        case ESP_SLEEP_WAKEUP_TOUCHPAD: return WakeReason::Touch;
-        case ESP_SLEEP_WAKEUP_ULP: return WakeReason::ULP;
-        default: return WakeReason::Other;
+    const uint32_t causes = esp_sleep_get_wakeup_causes();
+    if (causes == 0U || (causes & (1U << ESP_SLEEP_WAKEUP_UNDEFINED)) != 0U) {
+        return WakeReason::PowerOn;
     }
+    if ((causes & ((1U << ESP_SLEEP_WAKEUP_EXT0) | (1U << ESP_SLEEP_WAKEUP_EXT1))) != 0U) {
+        return WakeReason::ExternalPin;
+    }
+    if ((causes & (1U << ESP_SLEEP_WAKEUP_TIMER)) != 0U) return WakeReason::Timer;
+    if ((causes & (1U << ESP_SLEEP_WAKEUP_TOUCHPAD)) != 0U) return WakeReason::Touch;
+    if ((causes & (1U << ESP_SLEEP_WAKEUP_ULP)) != 0U) return WakeReason::ULP;
+    return WakeReason::Other;
 }
 
 bool PowerService::IsScheduledWake() const {
@@ -81,6 +87,10 @@ bool PowerService::IsScheduledWake() const {
     if (board_ != nullptr && !scheduled_sleep) {
         board_->CutBatteryPower();
         vTaskDelay(pdMS_TO_TICKS(100));
+    }
+    const int64_t boot_us = esp_timer_get_time();
+    if (boot_us > 0) {
+        AddActiveMs(static_cast<uint32_t>(boot_us / 1000));
     }
     esp_deep_sleep_start();
     abort();

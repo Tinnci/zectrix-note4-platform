@@ -8,6 +8,7 @@
 
 namespace {
 esp_sleep_wakeup_cause_t wake_cause = ESP_SLEEP_WAKEUP_UNDEFINED;
+uint32_t wake_causes_override = 0;
 TickType_t delays[2] = {};
 std::size_t delay_count = 0;
 std::jmp_buf shutdown_jump;
@@ -17,6 +18,9 @@ esp_err_t timer_result = ESP_OK;
 }
 
 esp_sleep_wakeup_cause_t esp_sleep_get_wakeup_cause() { return wake_cause; }
+uint32_t esp_sleep_get_wakeup_causes() {
+    return wake_causes_override != 0U ? wake_causes_override : (1U << static_cast<uint32_t>(wake_cause));
+}
 esp_err_t esp_sleep_enable_timer_wakeup(uint64_t value) { timer_us = value; return timer_result; }
 int64_t esp_timer_get_time() { return 1234567; }
 const char* esp_err_to_name(esp_err_t error) { return error == ESP_OK ? "ESP_OK" : "ESP_FAIL"; }
@@ -60,9 +64,14 @@ int main() {
         {ESP_SLEEP_WAKEUP_GPIO, WakeReason::Other},
     };
     for (const WakeCase& wake_case : wake_cases) {
+        wake_causes_override = 0;
         wake_cause = wake_case.raw;
         assert(service->GetWakeReason() == wake_case.expected);
     }
+    // Simultaneous EXT1 + TIMER prefers user button wake.
+    wake_causes_override = (1U << ESP_SLEEP_WAKEUP_EXT1) | (1U << ESP_SLEEP_WAKEUP_TIMER);
+    assert(service->GetWakeReason() == WakeReason::ExternalPin);
+    wake_causes_override = 0;
 
     for (const auto cleanup_result : {ESP_OK, ESP_FAIL}) {
         board.power_event_count = delay_count = 0;

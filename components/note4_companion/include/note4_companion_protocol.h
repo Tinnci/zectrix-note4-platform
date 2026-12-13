@@ -24,12 +24,27 @@ constexpr uint16_t kHelloCompanionIdentityType = 2;
 constexpr uint16_t kHelloAckStatusType = 3;
 constexpr uint16_t kHelloClockSampleType = 5;
 constexpr uint16_t kHelloHubHmacType = 6;
+constexpr uint16_t kHelloAckTelemetryType = 7;
 constexpr std::size_t kClockSampleValueSize = 12;
 constexpr std::size_t kHubPskSize = 32;
 constexpr std::size_t kHubHmacTagSize = 32;
 constexpr std::size_t kHelloHubHmacValueSize = 4 + kHubHmacTagSize;
+constexpr std::size_t kHelloAckTelemetryValueSize = 36;
 constexpr uint16_t kN4HabBeaconServiceUuid = 0xFC4E;
 constexpr std::size_t kN4HabBeaconSize = 10;
+constexpr std::size_t kN4HabBeaconV2Size = 18;
+
+// Ambient audio & hardware command message types (MessageClass::kCommand = 2).
+constexpr uint16_t kCommandPlayChimeMessageType = 10;
+constexpr uint16_t kCommandAudioMuteMessageType = 12;
+
+// Bulk BLE audio stream message types (MessageClass::kStream = 3).
+constexpr uint16_t kStreamAudioBeginMessageType = 1;
+constexpr uint16_t kStreamAudioChunkMessageType = 2;
+constexpr uint16_t kStreamAudioEndMessageType = 3;
+constexpr uint16_t kStreamAudioAckMessageType = 4;
+constexpr uint8_t kAudioStreamCodecImaAdpcm8k = 1;
+constexpr std::size_t kMaxAudioStreamBytes = 32768;
 
 struct ClockSample {
     int64_t unix_milliseconds = 0;

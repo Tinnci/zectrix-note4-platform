@@ -38,6 +38,7 @@ struct BleSnapshot {
     bool notifications_enabled = false;
     // A frame is in flight or a complete received frame awaits consumption.
     bool data_active = false;
+    uint16_t mtu = 23;
 };
 
 class BleLink final : public companion::ConnectivityLink {

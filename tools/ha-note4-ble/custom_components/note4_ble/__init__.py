@@ -15,12 +15,23 @@ from homeassistant.helpers import config_validation as cv
 from .const import (
     ATTR_AUTO_FOCUS,
     ATTR_BODY,
+    ATTR_CHIME_ID,
+    ATTR_CHIME_ON_EXPIRE,
     ATTR_FORCE,
     ATTR_GENERATION,
+    ATTR_ICON_ID,
+    ATTR_IGNORE_QUIET_HOURS,
+    ATTR_INVERTED,
+    ATTR_MESSAGE,
+    ATTR_MUTED,
     ATTR_SEVERITY,
+    ATTR_TEXT,
+    ATTR_TIMER_SECONDS,
     ATTR_TITLE,
     ATTR_TOKEN_HEX,
     ATTR_TTL_MINUTES,
+    ATTR_VOICE,
+    ATTR_VOLUME,
     ATTR_WMO_CODE,
     CONF_CLOCK_SYNC_INTERVAL,
     CONF_HUB_PSK,
@@ -35,7 +46,11 @@ from .const import (
     DEFAULT_WEATHER_TTL_S,
     DOMAIN,
     SERVICE_ENROLL,
+    SERVICE_PLAY_CHIME,
     SERVICE_SEND_ALERT,
+    SERVICE_SET_AUDIO_MUTE,
+    SERVICE_SET_STATUS_PILL,
+    SERVICE_SPEAK,
     SERVICE_SYNC_NOW,
 )
 from .protocol import VALID_WMO_CODES, parse_hub_psk
@@ -129,6 +144,56 @@ def _register_services(hass: HomeAssistant) -> None:
                     auto_focus=auto_focus,
                 )
 
+    async def _handle_set_status_pill(call: ServiceCall) -> None:
+        text = str(call.data.get(ATTR_TEXT, ""))
+        inverted = bool(call.data.get(ATTR_INVERTED, True))
+        icon_id = int(call.data.get(ATTR_ICON_ID, 0))
+        ttl_minutes = int(call.data.get(ATTR_TTL_MINUTES, 60))
+        timer_seconds = int(call.data.get(ATTR_TIMER_SECONDS, 0))
+        chime_on_expire = bool(call.data.get(ATTR_CHIME_ON_EXPIRE, True))
+        for manager in list(hass.data.get(DOMAIN, {}).values()):
+            if isinstance(manager, Note4BleSyncManager):
+                await manager.async_set_status_pill(
+                    text=text,
+                    inverted=inverted,
+                    icon_id=icon_id,
+                    ttl_minutes=ttl_minutes,
+                    timer_seconds=timer_seconds,
+                    chime_on_expire=chime_on_expire,
+                )
+
+    async def _handle_play_chime(call: ServiceCall) -> None:
+        chime_id = int(call.data.get(ATTR_CHIME_ID, 1))
+        volume = int(call.data.get(ATTR_VOLUME, 70))
+        ignore_quiet = bool(call.data.get(ATTR_IGNORE_QUIET_HOURS, False))
+        for manager in list(hass.data.get(DOMAIN, {}).values()):
+            if isinstance(manager, Note4BleSyncManager):
+                await manager.async_play_chime(
+                    chime_id=chime_id,
+                    volume=volume,
+                    ignore_quiet_hours=ignore_quiet,
+                )
+
+    async def _handle_speak(call: ServiceCall) -> None:
+        message = str(call.data.get(ATTR_MESSAGE, ""))
+        voice = str(call.data.get(ATTR_VOICE, "zh-CN-XiaoxiaoNeural"))
+        volume = int(call.data.get(ATTR_VOLUME, 75))
+        ignore_quiet = bool(call.data.get(ATTR_IGNORE_QUIET_HOURS, False))
+        for manager in list(hass.data.get(DOMAIN, {}).values()):
+            if isinstance(manager, Note4BleSyncManager):
+                await manager.async_speak(
+                    message=message,
+                    voice=voice,
+                    volume=volume,
+                    ignore_quiet_hours=ignore_quiet,
+                )
+
+    async def _handle_set_audio_mute(call: ServiceCall) -> None:
+        muted = bool(call.data[ATTR_MUTED])
+        for manager in list(hass.data.get(DOMAIN, {}).values()):
+            if isinstance(manager, Note4BleSyncManager):
+                await manager.async_set_audio_mute(muted=muted)
+
     if not hass.services.has_service(DOMAIN, SERVICE_SYNC_NOW):
         hass.services.async_register(
             DOMAIN,
@@ -172,6 +237,68 @@ def _register_services(hass: HomeAssistant) -> None:
                 }
             ),
         )
+    if not hass.services.has_service(DOMAIN, SERVICE_SET_STATUS_PILL):
+        hass.services.async_register(
+            DOMAIN,
+            SERVICE_SET_STATUS_PILL,
+            _handle_set_status_pill,
+            schema=vol.Schema(
+                {
+                    vol.Optional(ATTR_TEXT, default=""): cv.string,
+                    vol.Optional(ATTR_INVERTED, default=True): cv.boolean,
+                    vol.Optional(ATTR_ICON_ID, default=0): vol.All(
+                        vol.Coerce(int), vol.Range(min=0, max=5)
+                    ),
+                    vol.Optional(ATTR_TTL_MINUTES, default=60): vol.All(
+                        vol.Coerce(int), vol.Range(min=0, max=10080)
+                    ),
+                    vol.Optional(ATTR_TIMER_SECONDS, default=0): vol.All(
+                        vol.Coerce(int), vol.Range(min=0, max=86400)
+                    ),
+                    vol.Optional(ATTR_CHIME_ON_EXPIRE, default=True): cv.boolean,
+                }
+            ),
+        )
+    if not hass.services.has_service(DOMAIN, SERVICE_PLAY_CHIME):
+        hass.services.async_register(
+            DOMAIN,
+            SERVICE_PLAY_CHIME,
+            _handle_play_chime,
+            schema=vol.Schema(
+                {
+                    vol.Optional(ATTR_CHIME_ID, default=1): vol.All(
+                        vol.Coerce(int), vol.Range(min=1, max=5)
+                    ),
+                    vol.Optional(ATTR_VOLUME, default=70): vol.All(
+                        vol.Coerce(int), vol.Range(min=0, max=100)
+                    ),
+                    vol.Optional(ATTR_IGNORE_QUIET_HOURS, default=False): cv.boolean,
+                }
+            ),
+        )
+    if not hass.services.has_service(DOMAIN, SERVICE_SPEAK):
+        hass.services.async_register(
+            DOMAIN,
+            SERVICE_SPEAK,
+            _handle_speak,
+            schema=vol.Schema(
+                {
+                    vol.Required(ATTR_MESSAGE): cv.string,
+                    vol.Optional(ATTR_VOICE, default="zh-CN-XiaoxiaoNeural"): cv.string,
+                    vol.Optional(ATTR_VOLUME, default=75): vol.All(
+                        vol.Coerce(int), vol.Range(min=0, max=100)
+                    ),
+                    vol.Optional(ATTR_IGNORE_QUIET_HOURS, default=False): cv.boolean,
+                }
+            ),
+        )
+    if not hass.services.has_service(DOMAIN, SERVICE_SET_AUDIO_MUTE):
+        hass.services.async_register(
+            DOMAIN,
+            SERVICE_SET_AUDIO_MUTE,
+            _handle_set_audio_mute,
+            schema=vol.Schema({vol.Required(ATTR_MUTED): cv.boolean}),
+        )
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
@@ -207,4 +334,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         hass.services.async_remove(DOMAIN, SERVICE_SYNC_NOW)
         hass.services.async_remove(DOMAIN, SERVICE_ENROLL)
         hass.services.async_remove(DOMAIN, SERVICE_SEND_ALERT)
+        hass.services.async_remove(DOMAIN, SERVICE_SET_STATUS_PILL)
+        hass.services.async_remove(DOMAIN, SERVICE_PLAY_CHIME)
+        hass.services.async_remove(DOMAIN, SERVICE_SPEAK)
+        hass.services.async_remove(DOMAIN, SERVICE_SET_AUDIO_MUTE)
     return unload_ok

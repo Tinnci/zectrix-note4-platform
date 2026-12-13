@@ -8,6 +8,7 @@ trap 'rm -f "$test_binary"' EXIT
   -I"$root_dir/tools/host_include" \
   -I"$root_dir/components/note4_power/include" \
   "$root_dir/components/note4_power/note4_power_service.cc" \
+  "$root_dir/components/note4_power/note4_power_telemetry.cc" \
   "$root_dir/tools/power_service_test.cc" -o "$test_binary"
 "$test_binary"
 
@@ -30,6 +31,7 @@ trap 'rm -f "$test_binary"' EXIT
   "$root_dir/components/note4_board/audio_codec.cc" \
   "$root_dir/components/note4_board/es8311_audio_codec.cc" \
   "$root_dir/components/note4_power/note4_power_service.cc" \
+  "$root_dir/components/note4_power/note4_power_telemetry.cc" \
   "$root_dir/components/note4_nfc_service/note4_nfc_service.cc" \
   "$root_dir/components/note4_companion/note4_enrollment_ndef.cc" \
   "$root_dir/components/note4_self_test/acoustic_selftest.cc" \
