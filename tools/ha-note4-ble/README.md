@@ -7,11 +7,24 @@ and requires **no long-lived HA API token**.
 
 ## Features
 - **Zero extra BLE scanning**: Registers a passive callback via
-  `homeassistant.components.bluetooth.async_register_callback(..., PASSIVE)`.
+  `homeassistant.components.bluetooth.async_register_callback(..., PASSIVE)` with
+  event-loop thread-safe marshaling (`loop.call_soon_threadsafe`) for HA 2026.12+.
+- **N4-HAB v1 Smart `0xFC4E` Beacon & Zero-Connection Idle**: Parses the 10-byte
+  `0000fc4e-0000-1000-8000-00805f9b34fb` service-data beacon (`flags`, `battery_pct`,
+  `todo_rev_lo`, `weather_rev_lo`, `boot_nonce`) and skips connecting completely when
+  Note4's clock is valid and revisions already match. Automatically self-heals
+  (`acked_revision = 0`) if Note4 reports `rev_lo == 0` after a flash or reset.
+- **Zero-Touch Hub HMAC-SHA256 Auth**: Optional 32-byte (`64` hex chars) `hub_psk`
+  authenticates `Hello` via `HELLO_HUB_HMAC_TYPE (6)` (`boot_nonce` LE + 32-byte
+  HMAC-SHA256 over `"N4HAB1" || mac_be || boot_nonce_le || companion_id || unix_ms_le`)
+  without requiring manual BLE bonding or ever logging the PSK in plaintext.
 - **Safe HCI slot coexistence**: Connects through `bleak_retry_connector.establish_connection()`
   with single-flight locking, 30 s cooldown, and exponential backoff up to 600 s.
 - **Zero-token local data access**: Reads `todo.*` lists (`todo.get_items`), `weather.*`
   states, and local timezone directly inside Home Assistant.
+- **Diagnostic sensor attributes (`sensor.note4_ble_status`)**: Exposes
+  `battery_pct`, `clock_invalid`, `hub_psk_configured`, beacon `rev_lo` values, and
+  sync revisions/timestamps.
 - **Services**:
   - `note4_ble.sync_now`: trigger an immediate sync (optional `force: true`).
   - `note4_ble.enroll`: supply a one-time pairing `generation` + 32-hex `token_hex`.
@@ -20,6 +33,7 @@ and requires **no long-lived HA API token**.
 ```yaml
 note4_ble:
   mac: "44:B1:76:AF:F2:42"
+  hub_psk: !secret note4_hub_psk   # optional 64-hex-char (32-byte) N4-HAB v1 PSK
   todo_entities:
     - todo.dai_ban_shi_xiang
     - todo.gou_wu_qing_dan

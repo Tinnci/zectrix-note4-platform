@@ -11,6 +11,7 @@ CONF_WEATHER_ENTITY = "weather_entity"
 CONF_WEATHER_PLACE = "weather_place"
 CONF_CLOCK_SYNC_INTERVAL = "clock_sync_interval"
 CONF_WEATHER_TTL = "weather_ttl"
+CONF_HUB_PSK = "hub_psk"
 
 DEFAULT_MAC = "44:B1:76:AF:F2:42"
 DEFAULT_CLOCK_SYNC_INTERVAL_S = 1800  # 30 min

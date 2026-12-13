@@ -9,13 +9,17 @@
           "todo_entities": "To-Do entities (comma-separated)",
           "weather_entity": "Weather entity (optional)",
           "weather_place": "Weather place label override (optional)",
-          "clock_sync_interval": "Clock sync interval (seconds)"
+          "clock_sync_interval": "Clock sync interval (seconds)",
+          "hub_psk": "N4-HAB v1 Hub PSK (optional, 64 hex chars)"
         }
       },
       "bluetooth_confirm": {
         "title": "Confirm Note4 E-Ink Device",
         "description": "Set up Note4 ({mac}) using Home Assistant Bluetooth."
       }
+    },
+    "error": {
+      "invalid_hub_psk": "Hub PSK must be empty or exactly 64 hexadecimal characters (32 bytes)."
     },
     "abort": {
       "already_configured": "This Note4 device is already configured."

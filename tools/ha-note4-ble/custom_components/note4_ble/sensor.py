@@ -54,6 +54,11 @@ class Note4BleStatusSensor(SensorEntity):
         return {
             "mac": self._manager.mac,
             "companion_id": self._manager.state.companion_id.hex(),
+            "hub_psk_configured": self._manager.hub_psk_configured,
+            "battery_pct": self._manager.battery_pct,
+            "clock_invalid": self._manager.clock_invalid,
+            "beacon_todo_rev_lo": self._manager.todo_rev_lo,
+            "beacon_weather_rev_lo": self._manager.weather_rev_lo,
             "todo_entities": self._manager.todo_entities,
             "todo_item_count": self._manager.todo_item_count,
             "todo_revision": todo_entry["revision"] if todo_entry else 0,

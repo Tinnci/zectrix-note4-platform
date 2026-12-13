@@ -9,13 +9,17 @@
           "todo_entities": "待办事项实体（逗号分隔）",
           "weather_entity": "天气实体（可选）",
           "weather_place": "天气地点名称覆盖（可选）",
-          "clock_sync_interval": "时钟同步间隔（秒）"
+          "clock_sync_interval": "时钟同步间隔（秒）",
+          "hub_psk": "N4-HAB v1 Hub PSK（可选，64 位十六进制字符）"
         }
       },
       "bluetooth_confirm": {
         "title": "确认 Note4 墨水屏设备",
         "description": "通过 Home Assistant 蓝牙配置 Note4 ({mac})。"
       }
+    },
+    "error": {
+      "invalid_hub_psk": "Hub PSK 必须为空或恰好 64 位十六进制字符（32 字节）。"
     },
     "abort": {
       "already_configured": "该 Note4 设备已配置。"
