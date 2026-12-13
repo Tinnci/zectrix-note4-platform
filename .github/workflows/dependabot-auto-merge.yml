@@ -1,6 +1,9 @@
 name: Dependabot auto-merge
 
-on: pull_request_target
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
 
 permissions:
   contents: write
@@ -9,12 +12,32 @@ permissions:
 jobs:
   dependabot:
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
     if: >-
-      github.event.pull_request.user.login == 'dependabot[bot]' &&
-      github.repository == 'Tinnci/zectrix-note4-platform'
+      github.repository == 'Tinnci/zectrix-note4-platform' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.actor.login == 'dependabot[bot]'
     steps:
       - name: Enable auto-merge (rebase, linear history)
-        run: gh pr merge --auto --rebase "$PR_URL"
         env:
-          PR_URL: ${{ github.event.pull_request.html_url }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.workflow_run.pull_requests[0].number }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          set -euo pipefail
+          pr_number="${PR_NUMBER}"
+          if [ -z "${pr_number}" ]; then
+            pr_number="$(gh pr list --state open --head "${HEAD_BRANCH}" --author "app/dependabot" --json number --jq '.[0].number // empty')"
+          fi
+          if [ -z "${pr_number}" ]; then
+            echo "No open Dependabot pull request found for branch ${HEAD_BRANCH}."
+            exit 0
+          fi
+          author="$(gh api "repos/${GH_REPO}/pulls/${pr_number}" --jq '.user.login')"
+          if [ "${author}" != "dependabot[bot]" ]; then
+            echo "Skipping PR #${pr_number}: author is ${author}, not dependabot[bot]."
+            exit 0
+          fi
+          gh pr merge --auto --rebase "${pr_number}"
