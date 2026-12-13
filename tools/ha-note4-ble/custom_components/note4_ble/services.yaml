@@ -1,0 +1,30 @@
+sync_now:
+  name: Sync Note4 Now
+  description: Trigger an immediate BLE sync with Note4 via Home Assistant Bluetooth.
+  fields:
+    force:
+      name: Force Push
+      description: Force re-sending To-Do and weather payloads even if hashes are unchanged.
+      default: false
+      selector:
+        boolean:
+
+enroll:
+  name: Enroll Note4 Companion Identity
+  description: Supply a one-time Note4 pairing enrollment proof (generation and 32-hex-char token) for the next BLE handshake.
+  fields:
+    generation:
+      name: Generation
+      description: Pairing generation number shown or advertised by Note4.
+      required: true
+      selector:
+        number:
+          min: 1
+          max: 4294967295
+          mode: box
+    token_hex:
+      name: Enrollment Token (Hex)
+      description: 16-byte (32 hex characters) single-use enrollment proof token.
+      required: true
+      selector:
+        text:
