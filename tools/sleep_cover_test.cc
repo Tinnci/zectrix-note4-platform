@@ -85,31 +85,50 @@ int main() {
         assert(controller.selected() == style && controller.Tick() == SleepCoverDecision::None);
     }
 
-    // ClockTodo dashboard snapshot defaults and population checks.
+    // ClockTodo & 3-card Sticker Carousel snapshot defaults and population checks.
     SleepCoverSnapshot default_cover;
     assert(!default_cover.has_todo && default_cover.todo.item_count == 0);
     assert(!default_cover.todo.has_more_items && default_cover.sync_source[0] == '\0');
+    assert(!default_cover.has_alert && default_cover.alert_revision == 0);
+    assert(!default_cover.has_weather && default_cover.carousel_card == 0 && !default_cover.sticker_mode);
 
     SleepCoverSnapshot clock_todo;
-    clock_todo.clock = {{2026, 9, 9, 0, 8, 30, 0}, time::ClockSource::System};
+    clock_todo.clock = {{2026, 12, 13, 0, 8, 30, 0}, time::ClockSource::System};
     clock_todo.power.battery_valid = true;
     clock_todo.power.battery_percent = 88;
     clock_todo.has_todo = true;
     clock_todo.todo.item_count = 3;
     clock_todo.todo.has_more_items = true;
-    clock_todo.todo.updated_at = 1788913800U;
+    clock_todo.todo.updated_at = 1797169200U;
     std::strcpy(clock_todo.todo.items[0].text.data(), "Review PR #85");
     clock_todo.todo.items[0].priority = 2;
     std::strcpy(clock_todo.todo.items[1].text.data(), "买咖啡豆");
     clock_todo.todo.items[1].completed = true;
     std::strcpy(clock_todo.todo.items[2].text.data(), "Sync Home Assistant");
-    std::strcpy(clock_todo.weather_line.data(), "Shanghai 24.5 C Clear");
+    std::strcpy(clock_todo.weather_line.data(), "Shanghai 11.0 C Storm");
+    clock_todo.has_weather = true;
+    clock_todo.weather_code = 95;
+    clock_todo.weather_deci_celsius = 110;
+    std::strcpy(clock_todo.weather_place.data(), "静安");
+    clock_todo.has_alert = true;
+    clock_todo.alert_revision = 7;
+    clock_todo.alert.auto_focus = true;
+    clock_todo.alert.severity = 3;
+    clock_todo.alert.wmo_code = 95;
+    clock_todo.alert.issued_at = 1797169200U;
+    clock_todo.alert.expires_at = 1797176400U;
+    std::strcpy(clock_todo.alert.title.data(), "雷阵雨提醒 · 静安 11°C");
+    std::strcpy(clock_todo.alert.body.data(), "出门请带伞\n睡前请关好门窗");
+    clock_todo.carousel_card = 1;
+    clock_todo.sticker_mode = true;
     std::strcpy(clock_todo.sync_source.data(), "BLE");
     assert(clock_todo.has_todo && clock_todo.todo.item_count == 3);
     assert(clock_todo.todo.items[0].priority == 2 && !clock_todo.todo.items[0].completed);
     assert(clock_todo.todo.items[1].completed && std::strcmp(clock_todo.todo.items[1].text.data(), "买咖啡豆") == 0);
+    assert(clock_todo.has_alert && clock_todo.alert_revision == 7 && clock_todo.alert.auto_focus);
+    assert(clock_todo.has_weather && clock_todo.weather_code == 95 && clock_todo.carousel_card == 1);
     assert(std::strcmp(clock_todo.sync_source.data(), "BLE") == 0);
     assert(CalendarForSleep(clock_todo.clock).valid);
 
-    std::puts("PASS: sleep calendar, ClockTodo snapshot, stable daily quotes, cover choices and deferred preview navigation.");
+    std::puts("PASS: sleep calendar, ClockTodo & Sticker Carousel snapshot, stable daily quotes, cover choices and deferred preview navigation.");
 }

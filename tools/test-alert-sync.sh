@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+set -euo pipefail
+root_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+test_binary=$(mktemp)
+trap 'rm -f "$test_binary"' EXIT
+flags=(-Wall -Wextra -Werror -pedantic)
+if [ "${NOTE4_COMPANION_SANITIZE:-0}" = 1 ]; then
+  flags+=(-g "-fsanitize=address,undefined" -fno-omit-frame-pointer)
+fi
+"${CXX:-c++}" -std=c++17 "${flags[@]}" \
+  -I"$root_dir/components/note4_companion/include" \
+  "$root_dir/tools/alert_sync_test.cc" -o "$test_binary"
+"$test_binary"
+echo 'PASS: durable alert sync tests.'

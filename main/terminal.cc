@@ -7,6 +7,7 @@
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "esp_attr.h"
 #include "note4_foreground_dispatch.h"
 #include "note4_input_service.h"
 #include "note4_language_setting.h"
@@ -20,6 +21,75 @@
 #endif
 
 namespace note4::terminal {
+
+namespace {
+// Persist carousel card selection and dismissed alert state across deep sleep.
+RTC_DATA_ATTR uint8_t g_active_carousel_card = 0;
+RTC_DATA_ATTR uint32_t g_dismissed_alert_revision = 0;
+RTC_DATA_ATTR uint32_t g_auto_focused_alert_revision = 0;
+RTC_DATA_ATTR bool g_alert_auto_focused = false;
+}  // namespace
+
+uint8_t TerminalApp::ActiveCarouselCard() const {
+    return g_active_carousel_card < app::SleepCoverSnapshot::kCarouselCardCount
+        ? g_active_carousel_card : 0;
+}
+
+void TerminalApp::SetActiveCarouselCard(uint8_t card) {
+    g_active_carousel_card = card % app::SleepCoverSnapshot::kCarouselCardCount;
+    g_alert_auto_focused = false;
+}
+
+void TerminalApp::ShiftCarouselCard(int delta) {
+    constexpr int kCount = static_cast<int>(app::SleepCoverSnapshot::kCarouselCardCount);
+    const int current = static_cast<int>(ActiveCarouselCard());
+    const int next = ((current + delta) % kCount + kCount) % kCount;
+    g_active_carousel_card = static_cast<uint8_t>(next);
+    g_alert_auto_focused = false;
+}
+
+uint32_t TerminalApp::DismissedAlertRevision() const {
+    return g_dismissed_alert_revision;
+}
+
+void TerminalApp::DismissAlert(uint32_t revision) {
+    if (revision > g_dismissed_alert_revision) {
+        g_dismissed_alert_revision = revision;
+    }
+    g_alert_auto_focused = false;
+    g_active_carousel_card = 0;
+}
+
+void TerminalApp::ApplyAlertAutoFocus(bool active, bool should_auto_focus, uint32_t revision) {
+    if (active) {
+        if (should_auto_focus &&
+            revision > g_dismissed_alert_revision &&
+            revision != g_auto_focused_alert_revision) {
+            g_active_carousel_card = 1;
+            g_alert_auto_focused = true;
+            g_auto_focused_alert_revision = revision;
+        }
+    } else if (g_alert_auto_focused) {
+        g_active_carousel_card = 0;
+        g_alert_auto_focused = false;
+    }
+}
+
+void TerminalApp::PulseBeaconSync() {
+#if CONFIG_NOTE4_ENABLE_CONNECTIVITY
+    if (!connectivity_) return;
+    power_snapshot_ = power_->ReadSnapshot();
+    connectivity_->UpdatePower(power_snapshot_);
+    UpdateBeaconStatus();
+    if (connectivity_->State() == connectivity::ConnectivityState::kStopped) {
+        if (connectivity_->Initialize() != connectivity::ConnectivityResult::kOk) {
+            NOTE4_LOGW(kTag, "beacon_pulse_start_failed", "");
+        }
+    }
+    NOTE4_LOGI(kTag, "beacon_sync_pulse", "card=%u",
+               static_cast<unsigned>(ActiveCarouselCard()));
+#endif
+}
 
 sdk::Status ToSdkStatus(esp_err_t result) {
     switch (result) {

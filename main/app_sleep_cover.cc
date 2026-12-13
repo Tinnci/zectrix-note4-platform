@@ -4,6 +4,7 @@
 #include "note4_storage_service.h"
 #include "note4_cover_image.h"
 #if CONFIG_NOTE4_ENABLE_CONNECTIVITY
+#include "note4_alert_sync.h"
 #include "note4_connectivity_service.h"
 #include "note4_todo_sync.h"
 #include "note4_weather_sync.h"
@@ -57,10 +58,15 @@ app::SleepCoverSnapshot TerminalApp::ReadSleepCover() {
         const Text condition = weather.code == 0 ? Text::WeatherClear : weather.code <= 3 ? Text::WeatherCloudy :
             weather.code <= 48 ? Text::WeatherFog : weather.code <= 57 ? Text::WeatherDrizzle :
             weather.code >= 95 ? Text::WeatherStorm :
-            ((weather.code >= 71 && weather.code <= 77) || weather.code >= 85) ? Text::WeatherSnow : Text::WeatherRain;
+            ((weather.code >= 71 && weather.code <= 77) || weather.code >= 85) ? Text::WeatherSnow :
+            (weather.code >= 80 && weather.code <= 82) ? Text::WeatherShowers : Text::WeatherRain;
         const int magnitude = weather.deci_celsius < 0 ? -weather.deci_celsius : weather.deci_celsius;
         std::snprintf(snapshot.weather_line.data(), snapshot.weather_line.size(), "%s %s%d.%d C %s",
             weather.place.data(), weather.deci_celsius < 0 ? "-" : "", magnitude / 10, magnitude % 10, Tr(condition));
+        snapshot.has_weather = true;
+        snapshot.weather_code = weather.code;
+        snapshot.weather_deci_celsius = weather.deci_celsius;
+        snapshot.weather_place = weather.place;
         ble_synced = true;
     }
     std::array<uint8_t, companion::kMaxTodoPayloadBytes> todo_data{};
@@ -68,11 +74,12 @@ app::SleepCoverSnapshot TerminalApp::ReadSleepCover() {
     uint32_t todo_revision = 0;
     companion::TodoSnapshot todo{};
     const bool clock_valid = snapshot.clock.source != time::ClockSource::Uptime;
+    const int64_t now_unix = time_->UnixSeconds();
     if (connectivity_ &&
         connectivity_->ReadDurableState(companion::kTodoSyncKey, &todo_revision,
             todo_data.data(), &todo_size) == companion::SyncStatus::kOk &&
         companion::DecodeTodoSnapshot(todo_data.data(), todo_size, &todo) &&
-        (clock_valid ? todo.Fresh(time_->UnixSeconds())
+        (clock_valid ? todo.Fresh(now_unix)
                      : (todo.updated_at != 0 && todo.expires_at == 0))) {
         static_assert(app::SleepCoverSnapshot::kMaxTodoItems == companion::kMaxTodoItems);
         static_assert(app::SleepCoverSnapshot::kMaxTodoItemTextBytes == companion::kMaxTodoItemTextBytes);
@@ -88,10 +95,44 @@ app::SleepCoverSnapshot TerminalApp::ReadSleepCover() {
         snapshot.has_todo = true;
         ble_synced = true;
     }
+    std::array<uint8_t, companion::kMaxAlertPayloadBytes> alert_data{};
+    std::size_t alert_size = alert_data.size();
+    uint32_t alert_revision = 0;
+    companion::AlertSnapshot alert{};
+    bool alert_active = false;
+    bool alert_auto_focus = false;
+    if (connectivity_ &&
+        connectivity_->ReadDurableState(companion::kAlertSyncKey, &alert_revision,
+            alert_data.data(), &alert_size) == companion::SyncStatus::kOk &&
+        companion::DecodeAlertSnapshot(alert_data.data(), alert_size, &alert)) {
+        alert_active = clock_valid
+            ? alert.Active(now_unix)
+            : (alert.severity != companion::kAlertSeverityNone &&
+               alert.issued_at != 0 && alert.expires_at == 0);
+        alert_auto_focus = clock_valid
+            ? alert.ShouldAutoFocus(now_unix)
+            : (alert.auto_focus && alert_active);
+        if (alert_active) {
+            static_assert(app::SleepCoverSnapshot::kMaxAlertTitleBytes == companion::kMaxAlertTitleBytes);
+            static_assert(app::SleepCoverSnapshot::kMaxAlertBodyBytes == companion::kMaxAlertBodyBytes);
+            snapshot.alert.auto_focus = alert.auto_focus;
+            snapshot.alert.severity = alert.severity;
+            snapshot.alert.wmo_code = alert.wmo_code;
+            snapshot.alert.issued_at = alert.issued_at;
+            snapshot.alert.expires_at = alert.expires_at;
+            snapshot.alert.title = alert.title;
+            snapshot.alert.body = alert.body;
+            snapshot.has_alert = true;
+            snapshot.alert_revision = alert_revision;
+            ble_synced = true;
+        }
+    }
+    ApplyAlertAutoFocus(alert_active, alert_auto_focus, alert_revision);
     if (ble_synced) {
         std::snprintf(snapshot.sync_source.data(), snapshot.sync_source.size(), "%s", "BLE");
     }
 #endif
+    snapshot.carousel_card = ActiveCarouselCard();
     return snapshot;
 }
 

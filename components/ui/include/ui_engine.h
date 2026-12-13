@@ -101,6 +101,8 @@ public:
     esp_err_t ShowSleepCover(const note4::app::SleepCoverSnapshot& snapshot,
                               note4::app::SleepCoverStyle style, bool preview = false,
                               bool preference_saved = true, const note4::app::SleepCoverImage* picture = nullptr);
+    esp_err_t ShowStickerCarousel(const note4::app::SleepCoverSnapshot& snapshot,
+                                  bool full_refresh = false);
 
     Canvas& canvas() { return canvas_; }
     auto InspectViews() const { return viewports_.Inspect(); }
