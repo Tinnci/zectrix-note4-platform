@@ -33,8 +33,13 @@ ConnectivityResult ConnectivityService::Stop() {
         SemaphoreGuard resource_guard(impl_->resource_mutex);
         impl_->initialized.store(false);
         impl_->stop_session_task.store(true);
+        impl_->clock_mailbox.Clear();
+        impl_->clock_sample_session_id = 0;
+        companion::SecureZero(impl_->hub_psk.data(), impl_->hub_psk.size());
+        impl_->hub_psk_valid.store(false, std::memory_order_release);
     }
     if (impl_->nfc_service != nullptr) impl_->nfc_service->SetEventCallback(nullptr);
+    impl_->ble.SetHubAuthEnabled(false);
     impl_->ble.WakeSessionWaiter();
     if (impl_->session_task_done != nullptr) {
         xSemaphoreTake(impl_->session_task_done, portMAX_DELAY);
@@ -42,6 +47,8 @@ ConnectivityResult ConnectivityService::Stop() {
         impl_->session_task_done = nullptr;
     }
     impl_->ble.Stop();
+    impl_->stop_session_task.store(false);
+    impl_->initialization_started = false;
     return (impl_->wifi_backend != nullptr &&
         impl_->wifi_backend->State() == WifiBackendState::kStopFailed) ||
         (impl_->BookBusy())
@@ -94,13 +101,19 @@ ConnectivityResult ConnectivityService::Initialize() {
                    note4::log::Token(esp_err_to_name(policy_result)).c_str());
     }
 
-    const ConnectivityResult result = Map(impl_->ble.Initialize());
-    if (result != ConnectivityResult::kOk) return result;
-
     impl_->LoadCompanionIdentity();
+    impl_->LoadHubPsk();
     const auto sync_status = impl_->sync_engine.Initialize(*impl_);
     if (sync_status != companion::SyncStatus::kOk) {
         NOTE4_LOGW(kTag, "sync_store_load", "status=%u", static_cast<unsigned>(sync_status));
+    }
+    impl_->ble.SetHubAuthEnabled(impl_->hub_psk_valid.load(std::memory_order_acquire));
+    impl_->RefreshBeaconStateLocked(true);
+
+    const ConnectivityResult result = Map(impl_->ble.Initialize());
+    if (result != ConnectivityResult::kOk) {
+        impl_->initialization_started = false;
+        return result;
     }
 
     if (impl_->nfc_service != nullptr) {
@@ -117,24 +130,25 @@ ConnectivityResult ConnectivityService::Initialize() {
     }
 
     auto rollback_startup = [this]() {
-        impl_->ReleasePrimitives();
         impl_->ble.Stop();
         if (impl_->nfc_service != nullptr) {
             impl_->nfc_service->SetEventCallback(nullptr);
         }
+        impl_->initialization_started = false;
         return ConnectivityResult::kUnavailable;
     };
 
-    impl_->clear_bonds_mutex = xSemaphoreCreateMutex();
-    impl_->clear_bonds_done = xSemaphoreCreateBinary();
-    impl_->resource_mutex = xSemaphoreCreateMutex();
-    impl_->session_task_done = xSemaphoreCreateBinary();
+    if (impl_->clear_bonds_mutex == nullptr) impl_->clear_bonds_mutex = xSemaphoreCreateMutex();
+    if (impl_->clear_bonds_done == nullptr) impl_->clear_bonds_done = xSemaphoreCreateBinary();
+    if (impl_->resource_mutex == nullptr) impl_->resource_mutex = xSemaphoreCreateMutex();
+    if (impl_->session_task_done == nullptr) impl_->session_task_done = xSemaphoreCreateBinary();
     if (impl_->clear_bonds_mutex == nullptr ||
         impl_->clear_bonds_done == nullptr ||
         impl_->resource_mutex == nullptr ||
         impl_->session_task_done == nullptr) {
         return rollback_startup();
     }
+    impl_->stop_session_task.store(false);
     if (xTaskCreate(&Impl::SessionTask, "note4_session", 8192, impl_, 4,
                     nullptr) != pdPASS) {
         return rollback_startup();

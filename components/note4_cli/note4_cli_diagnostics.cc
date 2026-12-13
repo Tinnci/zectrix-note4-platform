@@ -87,6 +87,7 @@ constexpr CommandDescriptor kConnectivity[] = {
     Leaf("remote-cover", "Show fresh cached page during sleep", "connectivity remote-cover <0|1>", Handler::kEdgeDisplay, Execution::kOwnerRequest, Access::kConfirm),
     Leaf("bthome", "Public battery broadcast on scheduled wakes", "connectivity bthome <0|1>", Handler::kEdgeTelemetry, Execution::kOwnerRequest, Access::kConfirm),
     Leaf("token", "Set read-only page token; '-' removes it", "connectivity token <token|->", Handler::kEdgeToken, Execution::kOwnerRequest, Access::kConfirm),
+    Leaf("hub-key", "Set 64-hex hub PSK; '-' removes it", "connectivity hub-key <64-hex|->", Handler::kHubKey, Execution::kOwnerRequest, Access::kConfirm),
 };
 constexpr CommandDescriptor kApps[] = {
     Leaf("list", "Compiled application catalog", "app list", Handler::kApps),
@@ -279,7 +280,7 @@ ExecuteStatus DiagnosticExecutor::Execute(const Invocation& invocation,
         return binary_ != nullptr && binary_->Start(output) ? ExecuteStatus::kBinary
                                                           : ExecuteStatus::kUnavailable;
     }
-    const bool configuration = command.handler >= Handler::kConnectivityConfigure && command.handler <= Handler::kEdgeDisplay;
+    const bool configuration = command.handler >= Handler::kConnectivityConfigure && command.handler <= Handler::kHubKey;
     if (!configuration && command.handler != Handler::kLogFollow &&
         command.handler != Handler::kLogLevel && command.handler != Handler::kTimeSync &&
         command.handler != Handler::kDisplayTelemetry &&
@@ -446,6 +447,29 @@ ExecuteStatus DiagnosticExecutor::Execute(const Invocation& invocation,
             request.config = ControlRequest::Config::EdgeToken;
             request.operation = ControlOperation::kConnectivityConfigure;
             break;
+        case Handler::kHubKey: {
+            if (arguments != 1) return ExecuteStatus::kInvalidArguments;
+            const char* arg = invocation[resolution.argument_index];
+            if (std::strcmp(arg, "-") != 0) {
+                if (std::strlen(arg) != 64) return ExecuteStatus::kInvalidArguments;
+                bool all_zero = true;
+                for (std::size_t i = 0; i < 64; ++i) {
+                    const char ch = arg[i];
+                    const bool is_hex = (ch >= '0' && ch <= '9') ||
+                                        (ch >= 'a' && ch <= 'f') ||
+                                        (ch >= 'A' && ch <= 'F');
+                    if (!is_hex) return ExecuteStatus::kInvalidArguments;
+                    if (ch != '0') all_zero = false;
+                }
+                if (all_zero || !CopyBoundedText(&request.text1, arg)) {
+                    ClearRequestSecrets(&request);
+                    return ExecuteStatus::kInvalidArguments;
+                }
+            }
+            request.config = ControlRequest::Config::HubKey;
+            request.operation = ControlOperation::kConnectivityConfigure;
+            break;
+        }
         case Handler::kWifiClear:
             if (arguments != 0) return ExecuteStatus::kInvalidArguments;
             request.config = ControlRequest::Config::WifiClear;
@@ -484,6 +508,7 @@ ExecuteStatus DiagnosticExecutor::Execute(const Invocation& invocation,
     }
     if (IsMutation(request.operation)) {
         confirmation_ = request;
+        ClearRequestSecrets(&request);
         confirmation_handler_ = handler;
         confirmation_token_ = ++next_token_;
         if (!confirmation_token_) confirmation_token_ = ++next_token_;
@@ -786,7 +811,7 @@ ExecuteStatus DiagnosticExecutor::FormatResult(BoundedOutput* output) {
             static_cast<long long>(t.accepted_age_ms), static_cast<long long>(t.sync.correction_ms), static_cast<unsigned long>(t.sync.rejected));
         else output->Append("Automatic sync uses existing authorized Companion/verified HTTPS traffic.\r\nNo extra connection; schedulers use monotonic time.");
         more = page_ < 2;
-    } else if (active_ >= Handler::kConnectivityConfigure && active_ <= Handler::kEdgeDisplay) {
+    } else if (active_ >= Handler::kConnectivityConfigure && active_ <= Handler::kHubKey) {
         output->Append("Connectivity configuration saved. Background changes apply on next sleep/wake.");
     } else if (active_ == Handler::kConnectivity) {
         const auto& c = result_.connectivity;
@@ -795,8 +820,8 @@ ExecuteStatus DiagnosticExecutor::FormatResult(BoundedOutput* output) {
             c.ssid.data(), c.address[0] ? c.address.data() : "unavailable");
         else if (page_ == 1) Format(output, "mac_valid=%u mac=%02x:%02x:%02x:%02x:%02x:%02x\r\nrssi_valid=%u rssi_dbm=%d (association sample)",
             c.mac_valid, c.mac[0], c.mac[1], c.mac[2], c.mac[3], c.mac[4], c.mac[5], c.rssi_valid, c.rssi);
-        else if (page_ == 2) Format(output, "ble=%.23s session=%lu pairing=%u\r\nencrypted=%u authenticated=%u bonded=%u negotiated=%u peer_authorized=%u",
-            c.ble.data(), static_cast<unsigned long>(c.session), c.pairing, c.encrypted, c.authenticated, c.bonded, c.negotiated, c.authorized);
+        else if (page_ == 2) Format(output, "ble=%.23s session=%lu pairing=%u\r\nencrypted=%u authenticated=%u bonded=%u negotiated=%u peer_authorized=%u hub_psk=%u",
+            c.ble.data(), static_cast<unsigned long>(c.session), c.pairing, c.encrypted, c.authenticated, c.bonded, c.negotiated, c.authorized, c.hub_psk);
         else if (page_ == 3) Format(output, "policy=%u wifi_credentials=%u config_valid=%u background=%u remote_cover=%u bthome=%u\r\ninterval_s=%lu budget_ms=%lu min_battery=%u quiet=%u..%u",
             c.policy, c.credentials, c.config_valid, c.background, c.remote_display, c.bthome,
             static_cast<unsigned long>(c.interval_seconds), static_cast<unsigned long>(c.budget_ms), c.minimum_battery, c.quiet_start, c.quiet_end);

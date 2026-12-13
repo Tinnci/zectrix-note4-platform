@@ -5,6 +5,7 @@
 #include "note4_cover_image.h"
 #if CONFIG_NOTE4_ENABLE_CONNECTIVITY
 #include "note4_connectivity_service.h"
+#include "note4_todo_sync.h"
 #include "note4_weather_sync.h"
 #endif
 #include <cstdio>
@@ -45,6 +46,7 @@ app::SleepCoverSnapshot TerminalApp::ReadSleepCover() {
     snapshot.reading.progress_per_mille = reading.progress_per_mille;
     snapshot.has_reading = reading.state == app::ReadingOverview::State::Saved;
 #if CONFIG_NOTE4_ENABLE_CONNECTIVITY
+    bool ble_synced = false;
     std::array<uint8_t, 61> weather_data{};
     std::size_t weather_size = weather_data.size();
     uint32_t revision = 0;
@@ -59,6 +61,35 @@ app::SleepCoverSnapshot TerminalApp::ReadSleepCover() {
         const int magnitude = weather.deci_celsius < 0 ? -weather.deci_celsius : weather.deci_celsius;
         std::snprintf(snapshot.weather_line.data(), snapshot.weather_line.size(), "%s %s%d.%d C %s",
             weather.place.data(), weather.deci_celsius < 0 ? "-" : "", magnitude / 10, magnitude % 10, Tr(condition));
+        ble_synced = true;
+    }
+    std::array<uint8_t, companion::kMaxTodoPayloadBytes> todo_data{};
+    std::size_t todo_size = todo_data.size();
+    uint32_t todo_revision = 0;
+    companion::TodoSnapshot todo{};
+    const bool clock_valid = snapshot.clock.source != time::ClockSource::Uptime;
+    if (connectivity_ &&
+        connectivity_->ReadDurableState(companion::kTodoSyncKey, &todo_revision,
+            todo_data.data(), &todo_size) == companion::SyncStatus::kOk &&
+        companion::DecodeTodoSnapshot(todo_data.data(), todo_size, &todo) &&
+        (clock_valid ? todo.Fresh(time_->UnixSeconds())
+                     : (todo.updated_at != 0 && todo.expires_at == 0))) {
+        static_assert(app::SleepCoverSnapshot::kMaxTodoItems == companion::kMaxTodoItems);
+        static_assert(app::SleepCoverSnapshot::kMaxTodoItemTextBytes == companion::kMaxTodoItemTextBytes);
+        snapshot.todo.item_count = todo.item_count;
+        snapshot.todo.has_more_items = todo.has_more_items;
+        snapshot.todo.updated_at = todo.updated_at;
+        snapshot.todo.expires_at = todo.expires_at;
+        for (std::size_t i = 0; i < todo.item_count && i < snapshot.todo.items.size(); ++i) {
+            snapshot.todo.items[i].text = todo.items[i].text;
+            snapshot.todo.items[i].completed = todo.items[i].completed;
+            snapshot.todo.items[i].priority = todo.items[i].priority;
+        }
+        snapshot.has_todo = true;
+        ble_synced = true;
+    }
+    if (ble_synced) {
+        std::snprintf(snapshot.sync_source.data(), snapshot.sync_source.size(), "%s", "BLE");
     }
 #endif
     return snapshot;

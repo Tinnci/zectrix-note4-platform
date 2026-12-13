@@ -507,7 +507,10 @@ void TestReflectionAndConfirmation() {
     assert(Run(executor, dispatcher, "power status").find("mv=3890") != std::string::npos);
     assert(Run(executor, dispatcher, "time get").find("2024-02-29") != std::string::npos);
     assert(Run(executor, dispatcher, "time sync").find("source=companion") != std::string::npos);
-    assert(Run(executor, dispatcher, "connectivity status").find("peer_authorized=0") != std::string::npos);
+    assert(Run(executor, dispatcher, "connectivity status").find("peer_authorized=0 hub_psk=0") != std::string::npos);
+    owner.sample.connectivity.hub_psk = true;
+    assert(Run(executor, dispatcher, "connectivity status").find("peer_authorized=0 hub_psk=1") != std::string::npos);
+    owner.sample.connectivity.hub_psk = false;
     const auto policy_confirm = Confirmation(executor, "connectivity policy offline");
     assert(Run(executor, dispatcher, policy_confirm.c_str()).find("configuration saved") != std::string::npos);
     assert(owner.last_request.operation == ControlOperation::kConnectivityConfigure && owner.last_request.values[0] == 3);
@@ -525,6 +528,46 @@ void TestReflectionAndConfirmation() {
     assert(token_confirm.find("0123456789abcdef") == std::string::npos);
     Run(executor, dispatcher, token_confirm.c_str());
     assert(owner.last_request.config == ControlRequest::Config::EdgeToken);
+
+    const std::string valid_hub_key =
+        "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+    {
+        BoundedOutput prompt_out;
+        assert(executor.Execute(Parse(("connectivity hub-key " + valid_hub_key).c_str()), &prompt_out) ==
+               ExecuteStatus::kOk);
+        assert(std::string(prompt_out.data()).find("0001020304050607") == std::string::npos);
+        const std::string text = prompt_out.data();
+        const auto start = text.find("Type confirm ");
+        assert(start != std::string::npos);
+        const auto value = start + std::strlen("Type ");
+        const std::string hub_confirm = text.substr(value, text.find(" within", value) - value);
+        Run(executor, dispatcher, hub_confirm.c_str());
+        assert(owner.last_request.config == ControlRequest::Config::HubKey &&
+               std::strcmp(owner.last_request.text1.data(), valid_hub_key.c_str()) == 0);
+    }
+    const auto hub_clear_confirm = Confirmation(executor, "connectivity hub-key -");
+    Run(executor, dispatcher, hub_clear_confirm.c_str());
+    assert(owner.last_request.config == ControlRequest::Config::HubKey &&
+           owner.last_request.text1[0] == '\0');
+    {
+        Invocation parsed;
+        const std::string overlong_hub_key =
+            std::string("connectivity hub-key ") + std::string(65, 'a');
+        assert(ParseLine(overlong_hub_key.c_str(), overlong_hub_key.size(), &parsed) ==
+               ParseStatus::kTokenTooLong);
+        const std::string zero_hub_key =
+            std::string("connectivity hub-key ") + std::string(64, '0');
+        const std::string short_hub_key =
+            std::string("connectivity hub-key ") + std::string(63, 'a');
+        const std::string non_hex_hub_key =
+            std::string("connectivity hub-key ") + std::string(63, 'a') + "z";
+        for (const std::string& bad : {zero_hub_key, short_hub_key, non_hex_hub_key,
+                                       std::string("connectivity hub-key")}) {
+            BoundedOutput err_out;
+            assert(executor.Execute(Parse(bad.c_str()), &err_out) ==
+                   ExecuteStatus::kInvalidArguments);
+        }
+    }
 
     // Boundary lengths: 64-char passphrase and 64-char edge token fit without truncation.
     const std::string max_passphrase(64, 'p');

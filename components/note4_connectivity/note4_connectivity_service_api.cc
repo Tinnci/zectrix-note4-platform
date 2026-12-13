@@ -27,6 +27,7 @@ bool ConnectivityService::ReadSnapshot(ConnectivitySnapshot* output, bool wait) 
     snapshot.bonded = ble.bonded;
     snapshot.notifications_enabled = ble.notifications_enabled;
     snapshot.ble_data_active = ble.data_active;
+    snapshot.hub_psk_provisioned = impl_->hub_psk_valid.load(std::memory_order_acquire);
     snapshot.protocol_negotiated_local =
         ble.state == BleState::kTransportReady &&
         impl_->protocol_negotiated_local.load() &&
@@ -90,15 +91,110 @@ bool ConnectivityService::TakePairingPasskey(uint32_t* passkey) {
 
 void ConnectivityService::UpdatePower(
     const power::PowerSnapshot& power, companion::ProductPowerState state) {
-    if (impl_ == nullptr || impl_->resource_mutex == nullptr) return;
-    {
+    if (impl_ == nullptr) return;
+    impl_->beacon_external_power.store(power.external_power_present, std::memory_order_release);
+    const uint8_t pct = (power.battery_valid && !power.battery_absent)
+        ? std::min<uint8_t>(power.battery_percent, 100)
+        : 255;
+    impl_->beacon_battery_pct.store(pct, std::memory_order_release);
+    if (impl_->resource_mutex != nullptr) {
         SemaphoreGuard guard(impl_->resource_mutex);
         impl_->resource_conditions.external_power = power.external_power_present;
         impl_->resource_conditions.battery_percent = power.battery_valid && !power.battery_absent
             ? power.battery_percent : 0;
         impl_->resource_conditions.power_state = state;
+        impl_->RefreshBeaconStateLocked(false);
+    } else {
+        impl_->RefreshBeaconStateLocked(false);
     }
     impl_->ble.WakeSessionWaiter();
+}
+
+void ConnectivityService::SetBeaconStatus(bool clock_valid, bool low_batt_recovery) {
+    if (impl_ == nullptr) return;
+    const bool prev_clock =
+        impl_->beacon_clock_valid.exchange(clock_valid, std::memory_order_acq_rel);
+    const bool prev_recovery =
+        impl_->beacon_low_batt_recovery.exchange(low_batt_recovery, std::memory_order_acq_rel);
+    if (prev_clock != clock_valid || prev_recovery != low_batt_recovery) {
+        impl_->RefreshBeaconState(false);
+    }
+}
+
+ConnectivityResult ConnectivityService::SetHubPsk(
+    const uint8_t key[companion::kHubPskSize]) {
+    if (impl_ == nullptr || key == nullptr ||
+        IsAllZero(key, companion::kHubPskSize)) {
+        return ConnectivityResult::kInvalidState;
+    }
+    if (impl_->storage_service == nullptr ||
+        !impl_->storage_service->IsInitialized()) {
+        return ConnectivityResult::kUnavailable;
+    }
+    const esp_err_t saved =
+        impl_->storage_service->SetBlob(kHubPskKey, key, companion::kHubPskSize);
+    if (saved != ESP_OK) {
+        return ConnectivityResult::kTransportError;
+    }
+    if (impl_->resource_mutex != nullptr) {
+        SemaphoreGuard guard(impl_->resource_mutex);
+        std::memcpy(impl_->hub_psk.data(), key, companion::kHubPskSize);
+        impl_->hub_psk_valid.store(true, std::memory_order_release);
+        impl_->ble.SetHubAuthEnabled(true);
+        impl_->RefreshBeaconStateLocked(true);
+    } else {
+        std::memcpy(impl_->hub_psk.data(), key, companion::kHubPskSize);
+        impl_->hub_psk_valid.store(true, std::memory_order_release);
+        impl_->ble.SetHubAuthEnabled(true);
+        impl_->RefreshBeaconStateLocked(true);
+    }
+    NOTE4_LOGI(kTag, "hub_psk_saved", "");
+    impl_->ble.WakeSessionWaiter();
+    return ConnectivityResult::kOk;
+}
+
+ConnectivityResult ConnectivityService::ClearHubPsk() {
+    if (impl_ == nullptr) return ConnectivityResult::kInvalidState;
+    if (impl_->storage_service == nullptr ||
+        !impl_->storage_service->IsInitialized()) {
+        return ConnectivityResult::kUnavailable;
+    }
+    const esp_err_t erased = impl_->storage_service->Erase(kHubPskKey);
+    if (erased != ESP_OK && erased != ESP_ERR_NOT_FOUND) {
+        return ConnectivityResult::kTransportError;
+    }
+    uint32_t disconnect_session = 0;
+    const auto clear_state = [&]() {
+        companion::SecureZero(impl_->hub_psk.data(), impl_->hub_psk.size());
+        impl_->hub_psk_valid.store(false, std::memory_order_release);
+        impl_->ble.SetHubAuthEnabled(false);
+        impl_->clock_mailbox.Clear();
+        impl_->clock_sample_session_id = 0;
+        const auto link = impl_->ble.Snapshot();
+        if (!link.bonded && link.session_id != 0 &&
+            (link.state == BleState::kConnectedUnsecured ||
+             link.state == BleState::kTransportReady)) {
+            impl_->peer_authorized.store(false, std::memory_order_release);
+            disconnect_session = link.session_id;
+        }
+        impl_->RefreshBeaconStateLocked(true);
+    };
+    if (impl_->resource_mutex != nullptr) {
+        SemaphoreGuard guard(impl_->resource_mutex);
+        clear_state();
+    } else {
+        clear_state();
+    }
+    if (disconnect_session != 0) {
+        impl_->ble.DisconnectSession(disconnect_session);
+    }
+    NOTE4_LOGI(kTag, "hub_psk_cleared", "");
+    impl_->ble.WakeSessionWaiter();
+    return ConnectivityResult::kOk;
+}
+
+bool ConnectivityService::HasHubPsk() const {
+    return impl_ != nullptr && impl_->hub_psk_valid.load(std::memory_order_acquire);
 }
 
 ConnectivityResult ConnectivityService::SetUserPolicy(companion::UserConnectivityPolicy policy) {
@@ -263,16 +359,12 @@ bool ConnectivityService::TakeClockSample(companion::ClockSample* sample) {
         !impl_->resource_mutex) return false;
     SemaphoreGuard guard(impl_->resource_mutex, 0);
     if (!guard.locked()) return false;
-    bool received = false;
-    const auto link = impl_->ble.Snapshot();
-    const bool current = impl_->ble.WithCurrentTransportSession(link.session_id, [&]() {
-        const bool authorized = impl_->IsSessionPeerAuthorized(link) &&
-            impl_->protocol_negotiated_local.load() && impl_->protocol_session_id.load() == link.session_id;
-        received = impl_->clock_mailbox.Take(authorized ? link.session_id : 0,
-            static_cast<uint64_t>(esp_timer_get_time() / 1000), sample);
-    });
-    if (!current) impl_->clock_mailbox.Clear();
-    return received;
+    if (impl_->clock_sample_session_id == 0) return false;
+    const uint32_t authorized_session = impl_->clock_sample_session_id;
+    impl_->clock_sample_session_id = 0;
+    return impl_->clock_mailbox.Take(
+        authorized_session,
+        static_cast<uint64_t>(esp_timer_get_time() / 1000), sample);
 }
 
 bool ConnectivityService::TakeNetworkClockSample(time::TimeSample* sample) {
@@ -393,22 +485,40 @@ companion::SyncStatus ConnectivityService::PutDurableState(
 
 companion::SyncStatus ConnectivityService::ReadDurableState(
     uint16_t key, uint32_t* revision, uint8_t* value, std::size_t* size) const {
-    if (impl_ == nullptr || !impl_->initialized.load() || impl_->resource_mutex == nullptr) {
+    if (impl_ == nullptr) {
         return companion::SyncStatus::kNotInitialized;
     }
     if (revision == nullptr || size == nullptr || value == nullptr) return companion::SyncStatus::kInvalidArgument;
-    SemaphoreGuard guard(impl_->resource_mutex);
-    companion::DurableStateView state{};
-    auto status = impl_->sync_engine.ReadIncomingState(key, &state);
-    if (status == companion::SyncStatus::kOk) {
-        if (*size < state.value_size) status = companion::SyncStatus::kValueTooLarge;
-        else {
-            *revision = state.revision;
-            std::memcpy(value, state.value, state.value_size);
+    const auto read_locked = [&]() {
+        companion::DurableStateView state{};
+        auto status = impl_->sync_engine.ReadIncomingState(key, &state);
+        if (status == companion::SyncStatus::kOk) {
+            if (*size < state.value_size) status = companion::SyncStatus::kValueTooLarge;
+            else {
+                *revision = state.revision;
+                std::memcpy(value, state.value, state.value_size);
+            }
+            *size = state.value_size;
         }
-        *size = state.value_size;
+        return status;
+    };
+    if (impl_->initialized.load() && impl_->resource_mutex != nullptr) {
+        SemaphoreGuard guard(impl_->resource_mutex);
+        return read_locked();
     }
-    return status;
+    // Allow reading persisted durable state (To-Do/Weather) after Stop() or on
+    // scheduled calendar wakes without starting the BLE stack.
+    if (!impl_->sync_engine.IsInitialized()) {
+        if (impl_->storage_service == nullptr ||
+            !impl_->storage_service->IsInitialized()) {
+            return companion::SyncStatus::kNotInitialized;
+        }
+        const auto loaded = impl_->sync_engine.Initialize(*impl_);
+        if (loaded != companion::SyncStatus::kOk) {
+            return loaded;
+        }
+    }
+    return read_locked();
 }
 
 }  // namespace note4::connectivity

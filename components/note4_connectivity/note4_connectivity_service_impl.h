@@ -24,6 +24,9 @@
 #include "note4_companion_identity.h"
 #include "note4_companion_protocol.h"
 #include "note4_clock_sync.h"
+#include "note4_hub_auth.h"
+#include "note4_todo_sync.h"
+#include "note4_weather_sync.h"
 #include "note4_enrollment_publisher.h"
 #include "note4_nfc_service.h"
 #include "note4_pairing_bootstrap.h"
@@ -59,7 +62,13 @@ constexpr uint16_t kEnrollmentErrorStore = 9;
 constexpr uint16_t kEnrollmentErrorSyncRequired = 10;
 constexpr uint16_t kEnrollmentErrorSyncCursors = 11;
 constexpr uint16_t kEnrollmentErrorClockSample = 12;
+constexpr uint16_t kEnrollmentErrorUnsecuredLink = 13;
+constexpr uint16_t kEnrollmentErrorHubPskNotProvisioned = 14;
+constexpr uint16_t kEnrollmentErrorInvalidHubHmac = 15;
 constexpr char kSyncStateKey[] = "comp_sync";
+constexpr char kHubPskKey[] = "hub_psk";
+constexpr uint32_t kUnbondedHubSessionTimeoutMs = 15000;
+constexpr uint32_t kUnbondedHubRejectedGraceMs = 2000;
 
 inline ConnectivityResult Map(companion::LinkResult result) {
     switch (result) {
@@ -202,6 +211,18 @@ struct ConnectivityService::Impl : PhoneResourceSender, companion::SyncStore,
         ConnectivityResult::kTransportError};
     std::array<uint8_t, 16> stored_companion_id{};
     bool stored_companion_id_valid = false;
+    std::array<uint8_t, companion::kHubPskSize> hub_psk{};
+    std::atomic<bool> hub_psk_valid{false};
+    std::atomic<bool> beacon_clock_valid{false};
+    std::atomic<bool> beacon_low_batt_recovery{false};
+    std::atomic<bool> beacon_external_power{false};
+    std::atomic<uint8_t> beacon_battery_pct{255};
+    uint32_t clock_sample_session_id = 0;
+
+    ~Impl() override {
+        companion::SecureZero(hub_psk.data(), hub_psk.size());
+        hub_psk_valid.store(false, std::memory_order_release);
+    }
 #if CONFIG_NOTE4_ENABLE_WIFI
     std::unique_ptr<StoredWifiCredentials> wifi_credentials;
 #endif
@@ -303,6 +324,7 @@ struct ConnectivityService::Impl : PhoneResourceSender, companion::SyncStore,
             {
                 SemaphoreGuard guard(resource_mutex);
                 clock_mailbox.Clear();
+                clock_sample_session_id = 0;
                 sync_session.Disconnect();
                 if (storage_service != nullptr &&
                     storage_service->IsInitialized()) {
@@ -327,6 +349,7 @@ struct ConnectivityService::Impl : PhoneResourceSender, companion::SyncStore,
                 if (resource_client != nullptr) {
                     resource_client->PhoneDisconnected(MonotonicMilliseconds());
                 }
+                RefreshBeaconStateLocked(true);
             }
         }
         clear_bonds_result.store(result, std::memory_order_release);
@@ -397,12 +420,15 @@ struct ConnectivityService::Impl : PhoneResourceSender, companion::SyncStore,
         bool has_identity = false;
         bool has_cursors = false;
         bool has_clock = false;
+        bool has_hub_hmac = false;
         companion::SyncCursors peer_cursors{};
         companion::ClockSample clock{};
         uint32_t proof_generation = 0;
+        uint32_t hub_nonce = 0;
         std::array<uint8_t, 16> proof_token{};
         std::array<uint8_t, 16> proof_companion_id{};
         std::array<uint8_t, 16> identity_companion_id{};
+        std::array<uint8_t, companion::kHubHmacTagSize> hub_hmac_tag{};
     };
 
     static bool ParseHelloFields(uint32_t session_id,
@@ -484,6 +510,24 @@ struct ConnectivityService::Impl : PhoneResourceSender, companion::SyncStore,
                     decision->error_reason = kEnrollmentErrorClockSample;
                     return false;
                 }
+            } else if (field.type == companion::kHelloHubHmacType) {
+                if (parsed->has_hub_hmac) {
+                    LogEnrollmentRejection("duplicate_hub_hmac", session_id);
+                    decision->status = companion::kHelloAckStatusRejected;
+                    decision->error_reason = kEnrollmentErrorDuplicateField;
+                    return false;
+                }
+                parsed->has_hub_hmac = true;
+                if (companion::DecodeHelloHubHmacValue(
+                        field.value, field.value_size, &parsed->hub_nonce,
+                        parsed->hub_hmac_tag.data()) !=
+                        companion::ProtocolStatus::kOk ||
+                    parsed->hub_nonce == 0) {
+                    LogEnrollmentRejection("malformed_hub_hmac", session_id);
+                    decision->status = companion::kHelloAckStatusRejected;
+                    decision->error_reason = kEnrollmentErrorInvalidHubHmac;
+                    return false;
+                }
             } else if (field.required) {
                 LogEnrollmentRejection("unknown_required_field", session_id);
                 decision->status = companion::kHelloAckStatusRejected;
@@ -492,7 +536,8 @@ struct ConnectivityService::Impl : PhoneResourceSender, companion::SyncStore,
             }
         }
 
-        if (!parsed->has_cursors || (parsed->has_proof && parsed->has_identity)) {
+        if (!parsed->has_cursors || (parsed->has_proof && parsed->has_identity) ||
+            (parsed->has_proof && parsed->has_hub_hmac)) {
             decision->status = companion::kHelloAckStatusRejected;
             decision->error_reason = !parsed->has_cursors
                 ? kEnrollmentErrorSyncRequired
@@ -618,6 +663,79 @@ struct ConnectivityService::Impl : PhoneResourceSender, companion::SyncStore,
         }
     }
 
+    void AuthorizeWithHubHmac(uint32_t session_id,
+                              const ParsedHelloFields& parsed,
+                              HelloAckDecision* decision) {
+        if (!hub_psk_valid.load(std::memory_order_acquire)) {
+            LogEnrollmentRejection("hub_psk_not_provisioned", session_id);
+            ble.InvalidateBootNonceForSession(session_id);
+            peer_authorized.store(false, std::memory_order_release);
+            decision->status = companion::kHelloAckStatusRejected;
+            decision->error_reason = kEnrollmentErrorHubPskNotProvisioned;
+            return;
+        }
+        if (!parsed.has_identity) {
+            LogEnrollmentRejection("hub_missing_identity", session_id);
+            ble.InvalidateBootNonceForSession(session_id);
+            peer_authorized.store(false, std::memory_order_release);
+            decision->status = companion::kHelloAckStatusRejected;
+            decision->error_reason = kEnrollmentErrorNoStoredIdentity;
+            return;
+        }
+        if (!parsed.has_clock) {
+            LogEnrollmentRejection("hub_missing_clock", session_id);
+            ble.InvalidateBootNonceForSession(session_id);
+            peer_authorized.store(false, std::memory_order_release);
+            decision->status = companion::kHelloAckStatusRejected;
+            decision->error_reason = kEnrollmentErrorClockSample;
+            return;
+        }
+
+        std::array<uint8_t, companion::kHubPskSize> local_psk{};
+        bool have_psk = false;
+        {
+            SemaphoreGuard guard(resource_mutex);
+            if (hub_psk_valid.load(std::memory_order_acquire)) {
+                local_psk = hub_psk;
+                have_psk = true;
+            }
+        }
+
+        std::array<uint8_t, 6> own_mac_be{};
+        const bool mac_ok = ble.CopyOwnMacBe(&own_mac_be);
+        const uint32_t active_nonce = ble.ActiveBootNonce();
+        const bool verified =
+            have_psk && mac_ok && active_nonce != 0 &&
+            parsed.hub_nonce == active_nonce &&
+            companion::VerifyHubHmac(
+                local_psk.data(), own_mac_be.data(), parsed.hub_nonce,
+                parsed.identity_companion_id.data(),
+                parsed.clock.unix_milliseconds, parsed.hub_hmac_tag.data());
+        companion::SecureZero(local_psk.data(), local_psk.size());
+
+        if (!verified) {
+            LogEnrollmentRejection("invalid_hub_hmac", session_id);
+            ble.InvalidateBootNonceForSession(session_id);
+            peer_authorized.store(false, std::memory_order_release);
+            decision->status = companion::kHelloAckStatusRejected;
+            decision->error_reason = kEnrollmentErrorInvalidHubHmac;
+            return;
+        }
+
+        if (!ble.ConsumeBootNonceInTransportSession(
+                session_id, parsed.hub_nonce,
+                [&]() { SetSessionPeerAuthorized(session_id); })) {
+            LogEnrollmentRejection("hub_nonce_consumed", session_id);
+            peer_authorized.store(false, std::memory_order_release);
+            decision->status = companion::kHelloAckStatusRejected;
+            decision->error_reason = kEnrollmentErrorSessionBindFailed;
+            return;
+        }
+
+        NOTE4_LOGI(kTag, "hub_hmac_authorized", "session=%lu",
+                   static_cast<unsigned long>(session_id));
+    }
+
     HelloAckDecision ProcessHelloPayload(uint32_t session_id,
                                          const BleSnapshot& link,
                                          const companion::FrameView& frame) {
@@ -629,7 +747,16 @@ struct ConnectivityService::Impl : PhoneResourceSender, companion::SyncStore,
         decision.has_clock = parsed.has_clock;
         decision.clock = parsed.clock;
 
-        if (parsed.has_proof) {
+        const bool link_bonded_secure =
+            link.encrypted && link.authenticated && link.bonded;
+        if (parsed.has_hub_hmac) {
+            AuthorizeWithHubHmac(session_id, parsed, &decision);
+        } else if (!link_bonded_secure) {
+            LogEnrollmentRejection("unsecured_link", session_id);
+            peer_authorized.store(false, std::memory_order_release);
+            decision.status = companion::kHelloAckStatusRejected;
+            decision.error_reason = kEnrollmentErrorUnsecuredLink;
+        } else if (parsed.has_proof) {
             AuthorizeWithEnrollmentProof(session_id, parsed, &decision);
         } else if (parsed.has_identity) {
             AuthorizeWithStoredIdentity(session_id, parsed, &decision);
@@ -669,6 +796,7 @@ struct ConnectivityService::Impl : PhoneResourceSender, companion::SyncStore,
         std::memcpy(stored_companion_id.data(), companion_id,
                     stored_companion_id.size());
         stored_companion_id_valid = true;
+        RefreshBeaconState(false);
         NOTE4_LOGI(kTag, "companion_identity_persisted", "generation=%lu",
                    static_cast<unsigned long>(generation));
         return true;
@@ -700,6 +828,83 @@ struct ConnectivityService::Impl : PhoneResourceSender, companion::SyncStore,
                    static_cast<unsigned long>(record.enrollment_generation));
     }
 
+    void LoadHubPsk() {
+        companion::SecureZero(hub_psk.data(), hub_psk.size());
+        hub_psk_valid.store(false, std::memory_order_release);
+        if (storage_service == nullptr || !storage_service->IsInitialized()) {
+            return;
+        }
+        std::array<uint8_t, companion::kHubPskSize> buffer{};
+        std::size_t length = buffer.size();
+        const esp_err_t err = storage_service->GetBlob(
+            kHubPskKey, buffer.data(), &length);
+        if (err == ESP_OK && length == companion::kHubPskSize &&
+            !IsAllZero(buffer.data(), buffer.size())) {
+            hub_psk = buffer;
+            hub_psk_valid.store(true, std::memory_order_release);
+            NOTE4_LOGI(kTag, "hub_psk_loaded", "");
+        } else if (err == ESP_OK) {
+            NOTE4_LOGW(kTag, "hub_psk_invalid", "");
+        }
+        companion::SecureZero(buffer.data(), buffer.size());
+    }
+
+    companion::N4HabBeacon BuildBeaconLocked() const {
+        companion::N4HabBeacon beacon{};
+        beacon.version = companion::kN4HabBeaconVersion;
+        const bool psk = hub_psk_valid.load(std::memory_order_acquire);
+        uint8_t flags = 0;
+        if (!stored_companion_id_valid && !psk) {
+            flags |= companion::kBeaconFlagUnpaired;
+        }
+        if (!beacon_clock_valid.load(std::memory_order_acquire)) {
+            flags |= companion::kBeaconFlagClockInvalid;
+        }
+        if (beacon_external_power.load(std::memory_order_acquire)) {
+            flags |= companion::kBeaconFlagExternalPower;
+        }
+        if (beacon_low_batt_recovery.load(std::memory_order_acquire)) {
+            flags |= companion::kBeaconFlagLowBattRecovery;
+        }
+        if (psk) {
+            flags |= companion::kBeaconFlagHubPskProvisioned;
+        }
+        beacon.status_flags = flags;
+        beacon.battery_pct = beacon_battery_pct.load(std::memory_order_acquire);
+        beacon.todo_rev_lo = 0;
+        beacon.weather_rev_lo = 0;
+        if (sync_engine.IsInitialized()) {
+            const auto cursors = sync_engine.Cursors();
+            for (std::size_t i = 0; i < cursors.count; ++i) {
+                const auto& entry = cursors.entries[i];
+                if (entry.key == companion::kTodoSyncKey) {
+                    beacon.todo_rev_lo =
+                        static_cast<uint8_t>(entry.inbound_applied & 0xffU);
+                } else if (entry.key == companion::kWeatherSyncKey) {
+                    beacon.weather_rev_lo =
+                        static_cast<uint8_t>(entry.inbound_applied & 0xffU);
+                }
+            }
+        }
+        beacon.reserved = 0;
+        beacon.boot_nonce = 0;
+        return beacon;
+    }
+
+    void RefreshBeaconStateLocked(bool rotate_nonce = false) {
+        const auto beacon = BuildBeaconLocked();
+        ble.SetBeaconPayload(beacon, rotate_nonce);
+    }
+
+    void RefreshBeaconState(bool rotate_nonce = false) {
+        if (resource_mutex != nullptr) {
+            SemaphoreGuard guard(resource_mutex);
+            RefreshBeaconStateLocked(rotate_nonce);
+        } else {
+            RefreshBeaconStateLocked(rotate_nonce);
+        }
+    }
+
     static uint32_t MonotonicMilliseconds() {
         return static_cast<uint32_t>(esp_timer_get_time() / 1000);
     }
@@ -711,7 +916,6 @@ struct ConnectivityService::Impl : PhoneResourceSender, companion::SyncStore,
     void ResourceSessionChanged() {
         if (resource_mutex == nullptr) return;
         SemaphoreGuard guard(resource_mutex);
-        clock_mailbox.Clear();
         next_outbound_sequence = 1;
         sync_session.Disconnect();
         resource_phone_session = 0;
@@ -853,11 +1057,16 @@ struct ConnectivityService::Impl : PhoneResourceSender, companion::SyncStore,
                 consumed = sync_session.Receive(frame);
             }
         });
+        if (consumed) {
+            RefreshBeaconStateLocked(false);
+        }
         return consumed;
     }
 
     static void SessionTask(void* argument) {
         auto* self = static_cast<Impl*>(argument);
+        uint32_t unbonded_session_id = 0;
+        uint32_t unbonded_session_deadline_ms = 0;
         while (!self->stop_session_task.load()) {
             self->ProcessPendingCommands();
             self->ble.ProcessAdvertiseRequest();
@@ -872,8 +1081,37 @@ struct ConnectivityService::Impl : PhoneResourceSender, companion::SyncStore,
             }
             self->ResetSessionPeerAuthorizedIfNeeded(link.session_id);
             self->PollResource(link);
+
+            // Bound unauthenticated non-bonded hub connections so a stray
+            // scanner cannot hold Note4's single BLE connection slot.
+            uint32_t unbonded_wake_ms = UINT32_MAX;
+            const bool unbonded_pending =
+                link.session_id != 0 &&
+                (link.state == BleState::kConnectedUnsecured ||
+                 link.state == BleState::kTransportReady) &&
+                !link.bonded && !link.local_pairing_active &&
+                !self->IsSessionPeerAuthorized(link);
+            if (unbonded_pending) {
+                const uint32_t now_ms = MonotonicMilliseconds();
+                if (unbonded_session_id != link.session_id) {
+                    unbonded_session_id = link.session_id;
+                    unbonded_session_deadline_ms = now_ms + kUnbondedHubSessionTimeoutMs;
+                }
+                if (DeadlineReached(now_ms, unbonded_session_deadline_ms)) {
+                    NOTE4_LOGW(kTag, "hub_session_timeout", "session=%lu",
+                               static_cast<unsigned long>(link.session_id));
+                    self->ble.DisconnectSession(link.session_id);
+                    unbonded_session_id = 0;
+                } else {
+                    unbonded_wake_ms = unbonded_session_deadline_ms - now_ms;
+                }
+            } else {
+                unbonded_session_id = 0;
+            }
+
             const uint32_t session_wake_ms = std::min(
-                self->NextSessionWakeMs(), self->NextResourceWakeMs());
+                unbonded_wake_ms,
+                std::min(self->NextSessionWakeMs(), self->NextResourceWakeMs()));
 
             if (link.state != BleState::kTransportReady) {
                 self->protocol_negotiated_local.store(false);
@@ -884,8 +1122,9 @@ struct ConnectivityService::Impl : PhoneResourceSender, companion::SyncStore,
                 ReceivedFrame received{};
                 if (!self->ble.TakeReceivedFrame(&received)) {
                     self->ble.WaitForSessionEvent(std::min(
-                        self->NextSessionWakeMs(),
-                        self->NextResourceWakeMs()));
+                        unbonded_wake_ms,
+                        std::min(self->NextSessionWakeMs(),
+                                 self->NextResourceWakeMs())));
                     continue;
                 }
                 const uint32_t received_session_id = received.session_id;
@@ -1003,9 +1242,14 @@ struct ConnectivityService::Impl : PhoneResourceSender, companion::SyncStore,
                 if (decision.status == companion::kHelloAckStatusOk && decision.peer_authorized && decision.has_clock) {
                     SemaphoreGuard guard(self->resource_mutex);
                     self->ble.WithCurrentTransportSession(received_session_id, [&]() {
-                        if (self->peer_authorized.load() && self->peer_authorized_session_id.load() == received_session_id)
+                        if (self->peer_authorized.load() && self->peer_authorized_session_id.load() == received_session_id) {
                             self->clock_mailbox.Offer(decision.clock, received_session_id, received.received_at_ms);
+                            self->clock_sample_session_id = received_session_id;
+                        }
                     });
+                } else if (decision.status != companion::kHelloAckStatusOk && !link.bonded) {
+                    unbonded_session_id = received_session_id;
+                    unbonded_session_deadline_ms = MonotonicMilliseconds() + kUnbondedHubRejectedGraceMs;
                 }
                 NOTE4_LOGI(
                     kTag, "protocol_negotiated_local", "session=%lu request=%lu authorized=%d",

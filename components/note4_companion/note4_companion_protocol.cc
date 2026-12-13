@@ -233,6 +233,39 @@ ProtocolStatus DecodeCompanionIdentityValue(const uint8_t* value,
     return ProtocolStatus::kOk;
 }
 
+ProtocolStatus EncodeHelloHubHmacValue(uint32_t boot_nonce,
+                                       const uint8_t tag[kHubHmacTagSize],
+                                       uint8_t* output,
+                                       std::size_t output_capacity,
+                                       std::size_t* output_size) {
+    if (tag == nullptr || output == nullptr || output_size == nullptr) {
+        return ProtocolStatus::kInvalidArgument;
+    }
+    *output_size = 0;
+    if (output_capacity < kHelloHubHmacValueSize) {
+        return ProtocolStatus::kBufferTooSmall;
+    }
+    PutUInt32(output, boot_nonce);
+    std::memcpy(output + 4, tag, kHubHmacTagSize);
+    *output_size = kHelloHubHmacValueSize;
+    return ProtocolStatus::kOk;
+}
+
+ProtocolStatus DecodeHelloHubHmacValue(const uint8_t* value,
+                                       std::size_t value_size,
+                                       uint32_t* boot_nonce,
+                                       uint8_t* tag) {
+    if (value == nullptr || boot_nonce == nullptr || tag == nullptr) {
+        return ProtocolStatus::kInvalidArgument;
+    }
+    if (value_size != kHelloHubHmacValueSize) {
+        return ProtocolStatus::kMalformedTlv;
+    }
+    *boot_nonce = GetUInt32(value);
+    std::memcpy(tag, value + 4, kHubHmacTagSize);
+    return ProtocolStatus::kOk;
+}
+
 ProtocolStatus EncodeHelloAckStatusValue(uint8_t status, uint8_t flags,
                                          uint16_t error_reason,
                                          uint8_t* output,

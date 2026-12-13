@@ -48,7 +48,7 @@ enum class ControlStatus : uint8_t {
 };
 
 struct ControlRequest {
-    enum class Config : uint8_t { Policy, WifiSet, WifiClear, EdgeSource, EdgeSync, EdgeDisplay, EdgeToken, EdgeTelemetry };
+    enum class Config : uint8_t { Policy, WifiSet, WifiClear, EdgeSource, EdgeSync, EdgeDisplay, EdgeToken, EdgeTelemetry, HubKey };
     ControlOperation operation = ControlOperation::kSystemInfo;
     Origin origin = Origin::kUsbLocal;
     bool confirmed = false;

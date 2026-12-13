@@ -11,6 +11,7 @@
 #include "sdkconfig.h"
 #if CONFIG_NOTE4_ENABLE_CONNECTIVITY
 #include "note4_connectivity_service.h"
+#include "note4_hub_auth.h"
 #endif
 
 #include <algorithm>
@@ -215,6 +216,25 @@ cli::ControlStatus PlatformDiagnostics::Inspect(const cli::ControlRequest& reque
                 err = service->ConfigureEdgeToken(request.text1.data());
                 break;
             }
+            if (request.config == Config::HubKey) {
+                if (request.text1[0] == '\0') {
+                    const auto cleared = service->ClearHubPsk();
+                    return cleared == connectivity::ConnectivityResult::kOk ? cli::ControlStatus::kOk
+                        : cleared == connectivity::ConnectivityResult::kBusy ? cli::ControlStatus::kBusy
+                        : cli::ControlStatus::kUnavailable;
+                }
+                std::array<uint8_t, companion::kHubPskSize> key{};
+                const bool parsed = companion::ParseHexHubPsk(request.text1.data(), key.data());
+                if (!parsed) {
+                    companion::SecureZero(key.data(), key.size());
+                    return cli::ControlStatus::kInvalidArgument;
+                }
+                const auto saved = service->SetHubPsk(key.data());
+                companion::SecureZero(key.data(), key.size());
+                return saved == connectivity::ConnectivityResult::kOk ? cli::ControlStatus::kOk
+                    : saved == connectivity::ConnectivityResult::kBusy ? cli::ControlStatus::kBusy
+                    : cli::ControlStatus::kUnavailable;
+            }
             if (request.config == Config::Policy) {
                 if (request.values[0] > 3) return cli::ControlStatus::kInvalidArgument;
                 const auto set = service->SetUserPolicy(static_cast<companion::UserConnectivityPolicy>(request.values[0]));
@@ -294,6 +314,7 @@ cli::ControlStatus PlatformDiagnostics::Inspect(const cli::ControlRequest& reque
             c.encrypted = state.encrypted; c.authenticated = state.authenticated; c.bonded = state.bonded;
             c.authorized = state.peer_authorized; c.negotiated = state.protocol_negotiated_local;
             c.pairing = state.local_pairing_active; c.transfer = state.book_transfer_active; c.busy = state.resource_busy;
+            c.hub_psk = state.hub_psk_provisioned;
             c.mode = static_cast<uint8_t>(state.wifi.mode);
             c.ssid = state.wifi.ssid;
             // SSIDs are external bytes; never let terminal control codes escape.

@@ -67,7 +67,14 @@ void TerminalApp::Run() {
         NOTE4_LOGW(kTag, "language_fallback", "source=builtin");
 #if CONFIG_NOTE4_ENABLE_CONNECTIVITY
     connectivity_ = platform_.Services().Get<note4::connectivity::ConnectivityService>();
-    if (connectivity_) connectivity_->UpdatePower(power_->ReadSnapshot());
+    uint32_t low_batt_rec = 0;
+    low_batt_recovery_ =
+        storage_->GetUInt32(connectivity::kLowBatteryRecoveryKey, &low_batt_rec) == ESP_OK &&
+        low_batt_rec == 1;
+    if (connectivity_) {
+        connectivity_->UpdatePower(power_->ReadSnapshot());
+        UpdateBeaconStatus();
+    }
 #endif
     uint32_t sleep_style = static_cast<uint32_t>(note4::app::kSleepCoverDefault);
     const esp_err_t sleep_setting = storage_->GetUInt32(note4::app::kSleepCoverSettingKey, &sleep_style);
@@ -141,7 +148,11 @@ void TerminalApp::Run() {
 }
 
 void TerminalApp::UpdateSystemStatus() {
+    const int64_t sync_before_us = time_->Synchronization().accepted_us;
     platform_.Poll();
+    if (time_->Synchronization().accepted_us != sync_before_us) {
+        next_clock_sample_us_ = 0;
+    }
     const int64_t now = time_->MonotonicMicroseconds();
     if (now >= next_power_sample_us_) {
         power_snapshot_ = power_->ReadSnapshot();
@@ -159,6 +170,9 @@ void TerminalApp::UpdateSystemStatus() {
         status_.time_valid = clock.source != note4::time::ClockSource::Uptime;
         status_.hour = status_.time_valid ? static_cast<uint8_t>(value.hour) : 0;
         status_.minute = status_.time_valid ? static_cast<uint8_t>(value.minute) : 0;
+#if CONFIG_NOTE4_ENABLE_CONNECTIVITY
+        UpdateBeaconStatus();
+#endif
         next_clock_sample_us_ = now + 1000000;
     }
 #if CONFIG_NOTE4_ENABLE_CONNECTIVITY
@@ -434,6 +448,14 @@ ControlResult TerminalApp::Wait(uint32_t duration_ms, bool confirm_returns) {
 }
 
 #if CONFIG_NOTE4_ENABLE_CONNECTIVITY
+void TerminalApp::UpdateBeaconStatus() {
+    if (!connectivity_ || !time_) return;
+    const bool clock_valid =
+        time_->Now().source != note4::time::ClockSource::Uptime &&
+        time_->Status().utc_offset_known;
+    connectivity_->SetBeaconStatus(clock_valid, low_batt_recovery_);
+}
+
 bool TerminalApp::RunRecoverySyncWindow(bool scheduled_wake) {
     const auto health = platform_.Health().Snapshot();
     if (health.recovery_boot || health.storage_error != ESP_OK ||
@@ -444,11 +466,13 @@ bool TerminalApp::RunRecoverySyncWindow(bool scheduled_wake) {
     const bool low_batt_flag =
         storage_->GetUInt32(connectivity::kLowBatteryRecoveryKey, &low_batt_rec) == ESP_OK &&
         low_batt_rec == 1;
+    low_batt_recovery_ = low_batt_flag;
     const auto is_clock_valid = [this]() {
         return time_->Now().source != note4::time::ClockSource::Uptime &&
                time_->Status().utc_offset_known;
     };
     const bool initial_clock_valid = is_clock_valid();
+    UpdateBeaconStatus();
     const auto power = power_->ReadSnapshot();
     if (!connectivity::ShouldRunRecoverySync(power, initial_clock_valid, low_batt_flag)) {
         return false;
@@ -463,6 +487,8 @@ bool TerminalApp::RunRecoverySyncWindow(bool scheduled_wake) {
         connectivity_->State() != connectivity::ConnectivityState::kStopped;
     bool ble_started_here = false;
     if (connectivity_ != nullptr && !ble_was_running) {
+        connectivity_->UpdatePower(power);
+        UpdateBeaconStatus();
         if (connectivity_->Initialize() == connectivity::ConnectivityResult::kOk) {
             ble_started_here = true;
         } else {
@@ -481,6 +507,7 @@ bool TerminalApp::RunRecoverySyncWindow(bool scheduled_wake) {
             const int64_t now_us = time_->MonotonicMicroseconds();
             if (valid_since_us == 0) {
                 valid_since_us = now_us;
+                UpdateBeaconStatus();
             }
             if (now_us - valid_since_us >=
                 static_cast<int64_t>(connectivity::kRecoveryBlePostSyncGraceMs) * 1000LL) {
@@ -514,6 +541,7 @@ bool TerminalApp::RunRecoverySyncWindow(bool scheduled_wake) {
             NOTE4_LOGI(kTag, "recovery_sync_cancelled", "phase=sntp");
         } else if (sntp_result == connectivity::SntpSyncResult::kSynced) {
             const auto applied = time_->ApplySntpTime(sntp_unix_ms);
+            UpdateBeaconStatus();
             NOTE4_LOGI(kTag, "recovery_sntp_applied", "result=%s offset=%ld",
                        note4::log::Token(esp_err_to_name(applied)).c_str(),
                        static_cast<long>(time_->Status().utc_offset_seconds));
@@ -522,6 +550,7 @@ bool TerminalApp::RunRecoverySyncWindow(bool scheduled_wake) {
                        static_cast<unsigned>(sntp_result));
         }
         if (ble_was_running && (!scheduled_wake || cancelled) && connectivity_ != nullptr) {
+            UpdateBeaconStatus();
             if (connectivity_->Initialize() != connectivity::ConnectivityResult::kOk) {
                 NOTE4_LOGW(kTag, "recovery_ble_restart_failed", "");
             }
@@ -540,6 +569,8 @@ bool TerminalApp::RunRecoverySyncWindow(bool scheduled_wake) {
             NOTE4_LOGW(kTag, "low_batt_rec_clear_failed", "error=%s",
                        note4::log::Token(esp_err_to_name(cleared)).c_str());
         } else {
+            low_batt_recovery_ = false;
+            UpdateBeaconStatus();
             NOTE4_LOGI(kTag, "low_batt_rec_cleared", "");
         }
     }

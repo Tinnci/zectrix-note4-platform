@@ -52,6 +52,7 @@ enum class Handler : uint8_t {
     kEdgeToken,
     kEdgeTelemetry,
     kEdgeDisplay,
+    kHubKey,
     kDisplaySettings,
     kDisplayOrientation,
     kSleepOrientation,

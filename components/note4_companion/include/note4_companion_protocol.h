@@ -23,7 +23,13 @@ constexpr uint16_t kHelloEnrollmentProofType = 1;
 constexpr uint16_t kHelloCompanionIdentityType = 2;
 constexpr uint16_t kHelloAckStatusType = 3;
 constexpr uint16_t kHelloClockSampleType = 5;
+constexpr uint16_t kHelloHubHmacType = 6;
 constexpr std::size_t kClockSampleValueSize = 12;
+constexpr std::size_t kHubPskSize = 32;
+constexpr std::size_t kHubHmacTagSize = 32;
+constexpr std::size_t kHelloHubHmacValueSize = 4 + kHubHmacTagSize;
+constexpr uint16_t kN4HabBeaconServiceUuid = 0xFC4E;
+constexpr std::size_t kN4HabBeaconSize = 10;
 
 struct ClockSample {
     int64_t unix_milliseconds = 0;
@@ -156,6 +162,18 @@ ProtocolStatus DecodeCompanionIdentityValue(const uint8_t* value,
 ProtocolStatus EncodeClockSampleValue(const ClockSample& sample, uint8_t* output,
                                       std::size_t capacity, std::size_t* size);
 ProtocolStatus DecodeClockSampleValue(const uint8_t* value, std::size_t size, ClockSample* sample);
+
+// Encodes/decodes the N4-HAB v1 Hello Hub HMAC TLV value: boot_nonce uint32 LE,
+// followed by the 32-byte HMAC-SHA256 tag.
+ProtocolStatus EncodeHelloHubHmacValue(uint32_t boot_nonce,
+                                       const uint8_t tag[kHubHmacTagSize],
+                                       uint8_t* output,
+                                       std::size_t output_capacity,
+                                       std::size_t* output_size);
+ProtocolStatus DecodeHelloHubHmacValue(const uint8_t* value,
+                                       std::size_t value_size,
+                                       uint32_t* boot_nonce,
+                                       uint8_t* tag);
 
 // Encodes/decodes the HelloAck status TLV value: status byte, flags byte,
 // and uint16 LE error reason.

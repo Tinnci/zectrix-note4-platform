@@ -13,8 +13,10 @@ ble_gatt_chr_def kCharacteristics[] = {
         .access_cb = BleLink::Impl::Access,
         .arg = nullptr,
         .descriptors = nullptr,
-        .flags = BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_AUTHEN,
-        .min_key_size = 16,
+        // Link-level encryption/bonding or N4-HAB v1 Hub HMAC is strictly
+        // enforced in BleLink::Impl::Access and ConnectivityService Hello.
+        .flags = BLE_GATT_CHR_F_WRITE,
+        .min_key_size = 0,
         .val_handle = nullptr,
         .cpfd = nullptr,
     },
@@ -24,7 +26,7 @@ ble_gatt_chr_def kCharacteristics[] = {
         .arg = nullptr,
         .descriptors = nullptr,
         .flags = BLE_GATT_CHR_F_NOTIFY,
-        .min_key_size = 16,
+        .min_key_size = 0,
         .val_handle = nullptr,
         .cpfd = nullptr,
     },

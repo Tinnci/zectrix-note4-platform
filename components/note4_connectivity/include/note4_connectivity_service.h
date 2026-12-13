@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "note4_companion_protocol.h"
 #include "note4_resource_client.h"
 #include "note4_sync_engine.h"
 #include "note4_book_transfer.h"
@@ -48,6 +49,7 @@ struct ConnectivitySnapshot {
     bool bonded = false;
     bool notifications_enabled = false;
     bool ble_data_active = false;
+    bool hub_psk_provisioned = false;
     // The firmware accepted Hello and started HelloAck transport. This does not prove
     // that Android received the response, and it does not authorize the peer.
     bool protocol_negotiated_local = false;
@@ -97,6 +99,12 @@ public:
     // request. Radio policy treats an invalid battery sample conservatively.
     void UpdatePower(const power::PowerSnapshot& power,
         companion::ProductPowerState state = companion::ProductPowerState::kActive);
+    // Publishes clock/recovery status flags into the 0xFC4E N4-HAB v1 BLE beacon.
+    void SetBeaconStatus(bool clock_valid, bool low_batt_recovery);
+    // Provisions or clears the 32-byte N4-HAB v1 pre-shared key ("hub_psk" in NVS).
+    ConnectivityResult SetHubPsk(const uint8_t key[companion::kHubPskSize]);
+    ConnectivityResult ClearHubPsk();
+    bool HasHubPsk() const;
     ConnectivityResult SetUserPolicy(companion::UserConnectivityPolicy policy);
     // Internal provisioning API. The caller owns local user authorization.
     ConnectivityResult ConfigureWifi(const WifiCredentials& credentials);
