@@ -38,6 +38,24 @@ struct SleepCoverSnapshot {
     } reading;
     bool has_reading = false;
     std::array<char, 112> weather_line{};
+    // Durable To-Do list snapshot (mirrors note4::companion::TodoSnapshot without
+    // introducing a build dependency from note4_app on note4_companion).
+    static constexpr std::size_t kMaxTodoItems = 8;
+    static constexpr std::size_t kMaxTodoItemTextBytes = 36;
+    struct TodoItem {
+        std::array<char, kMaxTodoItemTextBytes + 1> text{};
+        bool completed = false;
+        uint8_t priority = 0;  // 0..3
+    };
+    struct Todo {
+        std::array<TodoItem, kMaxTodoItems> items{};
+        uint8_t item_count = 0;
+        bool has_more_items = false;
+        uint32_t updated_at = 0;
+        uint32_t expires_at = 0;
+    } todo{};
+    bool has_todo = false;
+    std::array<char, 24> sync_source{};
 };
 
 struct SleepCalendar {

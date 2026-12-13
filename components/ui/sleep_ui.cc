@@ -101,6 +101,161 @@ void DrawReading(Canvas& canvas, const SleepCoverSnapshot& snapshot) {
     canvas.FillRect(17, 230, 366 * progress / 1000, 3, true);
 }
 #endif
+constexpr unsigned kMaxVisibleTodoRows = 6;
+
+void DrawLargeClock(Canvas& canvas, int x, int y, unsigned hour, unsigned minute) {
+    if (hour > 99 || minute > 99) return;
+    const int hh_w = canvas.LargeNumberWidth(hour);
+    canvas.LargeNumber(x, y, hour);
+    const int colon_x = x + hh_w + 5;
+    canvas.FillRect(colon_x, y + 13, 5, 5, true);
+    canvas.FillRect(colon_x, y + 30, 5, 5, true);
+    canvas.LargeNumber(x + hh_w + 16, y, minute);
+}
+
+int LargeClockWidth(const Canvas& canvas, unsigned hour, unsigned minute) {
+    if (hour > 99 || minute > 99) return 0;
+    return canvas.LargeNumberWidth(hour) + 16 + canvas.LargeNumberWidth(minute);
+}
+
+void DrawTodoCheckbox(Canvas& canvas, int x, int y, bool completed, uint8_t priority) {
+    canvas.Rect(x, y + 2, 12, 12, true);
+    if (priority >= 2 && !completed) {
+        canvas.Rect(x + 1, y + 3, 10, 10, true);
+    }
+    if (completed) {
+        canvas.Line(x + 2, y + 8, x + 5, y + 11);
+        canvas.Line(x + 5, y + 11, x + 10, y + 4);
+        canvas.Line(x + 2, y + 9, x + 5, y + 12);
+        canvas.Line(x + 5, y + 12, x + 10, y + 5);
+    }
+}
+
+void FormatTodoCount(const SleepCoverSnapshot::Todo& todo, char* out, std::size_t out_size) {
+    const unsigned count = std::min<unsigned>(todo.item_count, SleepCoverSnapshot::kMaxTodoItems);
+    unsigned done = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        if (todo.items[i].completed) ++done;
+    }
+    const bool more = todo.has_more_items || count > kMaxVisibleTodoRows;
+    std::snprintf(out, out_size, more ? "%u/%u+" : "%u/%u", done, count);
+}
+
+void FormatSyncSource(const SleepCoverSnapshot& snapshot, char* out, std::size_t out_size) {
+    if (snapshot.sync_source[0] != '\0') {
+        auto copy = snapshot.sync_source;
+        copy.back() = '\0';
+        std::snprintf(out, out_size, "%s", copy.data());
+        return;
+    }
+    const char* fallback = snapshot.clock.source == note4::time::ClockSource::Rtc ? "RTC" :
+        snapshot.clock.source == note4::time::ClockSource::System ? "SYNC" : "LOCAL";
+    std::snprintf(out, out_size, "%s", fallback);
+}
+
+void FormatCompactBattery(const SleepCoverSnapshot& snapshot, char* out, std::size_t out_size) {
+    if (snapshot.power.battery_valid && !snapshot.power.battery_absent) {
+        std::snprintf(out, out_size, "%u%%", std::min<unsigned>(snapshot.power.battery_percent, 100));
+    } else {
+        std::snprintf(out, out_size, "--%%");
+    }
+}
+
+void DrawTodoRows(Canvas& canvas, const SleepCoverSnapshot::Todo& todo,
+                  int x, int y, int width, int row_height, int empty_y) {
+    const unsigned count = std::min<unsigned>(todo.item_count, SleepCoverSnapshot::kMaxTodoItems);
+    if (count == 0) {
+        canvas.TextCentered(empty_y, "All clear");
+        return;
+    }
+    const unsigned visible = std::min<unsigned>(count, kMaxVisibleTodoRows);
+    for (unsigned i = 0; i < visible; ++i) {
+        const auto& item = todo.items[i];
+        const int row_y = y + static_cast<int>(i) * row_height;
+        DrawTodoCheckbox(canvas, x, row_y, item.completed, item.priority);
+        auto text = item.text;
+        text.back() = '\0';
+        note4::ui::DrawUtf8Line(canvas, x + 18, row_y, text.data(), width - 18);
+    }
+}
+
+void DrawLandscapeClockTodo(Canvas& canvas, const SleepCoverSnapshot& snapshot, const SleepCalendar& calendar) {
+    const auto& date = snapshot.clock.value;
+    char count_label[16];
+    FormatTodoCount(snapshot.todo, count_label, sizeof(count_label));
+    if (calendar.valid) {
+        DrawLargeClock(canvas, 16, 28, static_cast<unsigned>(date.hour), static_cast<unsigned>(date.minute));
+        char date_line[24];
+        std::snprintf(date_line, sizeof(date_line), "%04d-%02d-%02d", date.year, date.month, date.day);
+        canvas.Text(208, 32, date_line);
+        canvas.Text(384 - canvas.TextWidth(count_label), 32, count_label);
+        canvas.Text(208, 54, Tr(kWeekdays[calendar.weekday]));
+    } else {
+        canvas.Text(16, 36, Tr(Text::TimeNotSet), 2);
+        canvas.Text(384 - canvas.TextWidth(count_label), 32, count_label);
+    }
+    canvas.Line(16, 84, 383, 84);
+    DrawTodoRows(canvas, snapshot.todo, 16, 92, 368, 24, 154);
+    canvas.Line(16, 244, 383, 244);
+
+    char source[24];
+    char battery[16];
+    char right_strip[44];
+    FormatSyncSource(snapshot, source, sizeof(source));
+    FormatCompactBattery(snapshot, battery, sizeof(battery));
+    std::snprintf(right_strip, sizeof(right_strip), "%s %s", source, battery);
+    const int right_w = canvas.TextWidth(right_strip);
+    canvas.Text(384 - right_w, 250, right_strip);
+    if (snapshot.weather_line[0] != '\0') {
+        auto weather = snapshot.weather_line;
+        weather.back() = '\0';
+        const int weather_w = 368 - right_w - 10;
+        if (weather_w > 24) {
+            note4::ui::DrawUtf8Line(canvas, 16, 250, weather.data(), weather_w);
+        }
+    }
+}
+
+void DrawPortraitClockTodo(Canvas& canvas, const SleepCoverSnapshot& snapshot, const SleepCalendar& calendar) {
+    const auto& date = snapshot.clock.value;
+    if (calendar.valid) {
+        const int clock_w = LargeClockWidth(canvas, static_cast<unsigned>(date.hour), static_cast<unsigned>(date.minute));
+        DrawLargeClock(canvas, (canvas.width() - clock_w) / 2, 14,
+                       static_cast<unsigned>(date.hour), static_cast<unsigned>(date.minute));
+        char date_line[48];
+        std::snprintf(date_line, sizeof(date_line), "%04d-%02d-%02d %s",
+                      date.year, date.month, date.day, Tr(kWeekdays[calendar.weekday]));
+        canvas.TextCentered(70, date_line);
+    } else {
+        canvas.TextCentered(24, Tr(Text::TimeNotSet), 2);
+        canvas.TextCentered(70, Tr(Text::SetClockForCalendar));
+    }
+    canvas.Line(16, 96, 283, 96);
+
+    char count_label[16];
+    FormatTodoCount(snapshot.todo, count_label, sizeof(count_label));
+    canvas.Text(16, 104, "TO-DO", 1, false, Canvas::TextStyle::Bold);
+    canvas.Text(284 - canvas.TextWidth(count_label), 104, count_label);
+    DrawTodoRows(canvas, snapshot.todo, 16, 128, 268, 30, 196);
+    const unsigned count = std::min<unsigned>(snapshot.todo.item_count, SleepCoverSnapshot::kMaxTodoItems);
+    if (snapshot.todo.has_more_items || count > kMaxVisibleTodoRows) {
+        const char* more_label = "+ more";
+        canvas.Text(284 - canvas.TextWidth(more_label), 308, more_label);
+    }
+
+    canvas.Line(16, 330, 283, 330);
+    if (snapshot.weather_line[0] != '\0') {
+        auto weather = snapshot.weather_line;
+        weather.back() = '\0';
+        note4::ui::DrawUtf8Line(canvas, 16, 336, weather.data(), 268);
+    }
+    char source[24];
+    char battery[16];
+    FormatSyncSource(snapshot, source, sizeof(source));
+    FormatCompactBattery(snapshot, battery, sizeof(battery));
+    canvas.Text(16, 356, source);
+    canvas.Text(284 - canvas.TextWidth(battery), 356, battery);
+}
 }  // namespace
 
 esp_err_t UiEngine::ShowSleepCoverMenu(SleepCoverStyle selected, SleepCoverStyle active,
@@ -167,13 +322,17 @@ esp_err_t UiEngine::ShowSleepCover(const SleepCoverSnapshot& snapshot, SleepCove
         if (!picture_loaded) return ESP_FAIL;
     }
     if (style == SleepCoverStyle::Dashboard) {
-        DrawCalendar(canvas_, snapshot, calendar);
+        if (snapshot.has_todo) {
+            DrawLandscapeClockTodo(canvas_, snapshot, calendar);
+        } else {
+            DrawCalendar(canvas_, snapshot, calendar);
 #if CONFIG_NOTE4_ENABLE_READER
-        DrawReading(canvas_, snapshot);
+            DrawReading(canvas_, snapshot);
 #endif
-        char line[96];
-        std::snprintf(line, sizeof(line), "%s %s", Tr(quote.first_text, quote.first), Tr(quote.second_text, quote.second));
-        note4::ui::DrawUtf8Line(canvas_, 16, 246, snapshot.weather_line[0] ? snapshot.weather_line.data() : line, 368);
+            char line[96];
+            std::snprintf(line, sizeof(line), "%s %s", Tr(quote.first_text, quote.first), Tr(quote.second_text, quote.second));
+            note4::ui::DrawUtf8Line(canvas_, 16, 246, snapshot.weather_line[0] ? snapshot.weather_line.data() : line, 368);
+        }
     } else if (style == SleepCoverStyle::Quote) {
         canvas_.TextCentered(31, Tr(Text::BetweenPages));
         DrawLandscape(canvas_, calendar.day_number);
@@ -219,6 +378,14 @@ esp_err_t UiEngine::ShowPortraitCalendar(const SleepCoverSnapshot& snapshot,
     } restore{*this};
     canvas_.Clear();
     const auto calendar = CalendarForSleep(snapshot.clock);
+    if (snapshot.has_todo) {
+        DrawPortraitClockTodo(canvas_, snapshot, calendar);
+        canvas_.FillRect(0, 378, 300, 22, true);
+        canvas_.TextFitted(8, 381, preview ? Tr(preference_saved ? Text::PreviewControls :
+            Text::UnsavedPreviewControls) : Tr(Text::WakeHint), 284, true);
+        sleep_surface_ = true;
+        return display_->PresentPortrait1Bpp(canvas_.data(), canvas_.size());
+    }
     canvas_.TextFitted(16, 12, Tr(Text::OfflineCalendar), 180, false, Canvas::TextStyle::Bold);
     char battery[24];
     if (snapshot.power.battery_valid && !snapshot.power.battery_absent)

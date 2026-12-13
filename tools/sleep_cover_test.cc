@@ -84,5 +84,32 @@ int main() {
         assert(sdk::IsOk(controller.Start(style)) && controller.scene() == SleepCoverScene::Choose);
         assert(controller.selected() == style && controller.Tick() == SleepCoverDecision::None);
     }
-    std::puts("PASS: sleep calendar, stable daily quotes, cover choices and deferred preview navigation.");
+
+    // ClockTodo dashboard snapshot defaults and population checks.
+    SleepCoverSnapshot default_cover;
+    assert(!default_cover.has_todo && default_cover.todo.item_count == 0);
+    assert(!default_cover.todo.has_more_items && default_cover.sync_source[0] == '\0');
+
+    SleepCoverSnapshot clock_todo;
+    clock_todo.clock = {{2026, 9, 9, 0, 8, 30, 0}, time::ClockSource::System};
+    clock_todo.power.battery_valid = true;
+    clock_todo.power.battery_percent = 88;
+    clock_todo.has_todo = true;
+    clock_todo.todo.item_count = 3;
+    clock_todo.todo.has_more_items = true;
+    clock_todo.todo.updated_at = 1788913800U;
+    std::strcpy(clock_todo.todo.items[0].text.data(), "Review PR #85");
+    clock_todo.todo.items[0].priority = 2;
+    std::strcpy(clock_todo.todo.items[1].text.data(), "买咖啡豆");
+    clock_todo.todo.items[1].completed = true;
+    std::strcpy(clock_todo.todo.items[2].text.data(), "Sync Home Assistant");
+    std::strcpy(clock_todo.weather_line.data(), "Shanghai 24.5 C Clear");
+    std::strcpy(clock_todo.sync_source.data(), "BLE");
+    assert(clock_todo.has_todo && clock_todo.todo.item_count == 3);
+    assert(clock_todo.todo.items[0].priority == 2 && !clock_todo.todo.items[0].completed);
+    assert(clock_todo.todo.items[1].completed && std::strcmp(clock_todo.todo.items[1].text.data(), "买咖啡豆") == 0);
+    assert(std::strcmp(clock_todo.sync_source.data(), "BLE") == 0);
+    assert(CalendarForSleep(clock_todo.clock).valid);
+
+    std::puts("PASS: sleep calendar, ClockTodo snapshot, stable daily quotes, cover choices and deferred preview navigation.");
 }
