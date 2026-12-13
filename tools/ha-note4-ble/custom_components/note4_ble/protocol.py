@@ -6,6 +6,8 @@ Matches C++ definitions byte-for-byte:
   - components/note4_companion/include/note4_sync_session.h
   - components/note4_companion/note4_sync_session.cc
   - components/note4_companion/include/note4_weather_sync.h
+  - components/note4_companion/include/note4_todo_sync.h
+  - components/note4_companion/include/note4_alert_sync.h
   - components/note4_connectivity/note4_ble_link_impl.h
   - protocol/golden-vectors.json
 """
@@ -92,6 +94,7 @@ SYNC_TLV_RESULT = 4
 # Durable state keys
 WEATHER_SYNC_KEY = 0x0102
 TODO_SYNC_KEY = 0x0103
+ALERT_SYNC_KEY = 0x0104
 
 # Weather snapshot bounds (matching note4_weather_sync.h)
 WEATHER_VERSION = 1
@@ -116,6 +119,20 @@ TODO_MAX_TEXT_BYTES = 36
 TODO_ITEM_FLAG_COMPLETED = 1 << 0
 TODO_ITEM_PRIORITY_SHIFT = 1
 TODO_ITEM_PRIORITY_MASK = 0x03
+
+# Alert snapshot bounds (0x0104, matching note4_alert_sync.h)
+ALERT_VERSION = 1
+ALERT_FLAG_AUTO_FOCUS = 1 << 0
+ALERT_HEADER_BYTES = 14
+ALERT_MAX_TITLE_BYTES = 36
+ALERT_MAX_BODY_BYTES = 72
+ALERT_MAX_PAYLOAD_BYTES = ALERT_HEADER_BYTES + ALERT_MAX_TITLE_BYTES + ALERT_MAX_BODY_BYTES  # 122 B
+
+ALERT_SEVERITY_NONE = 0
+ALERT_SEVERITY_INFO = 1
+ALERT_SEVERITY_ADVISORY = 2
+ALERT_SEVERITY_STORM = 3
+ALERT_MAX_SEVERITY = ALERT_SEVERITY_STORM
 
 
 class ProtocolError(ValueError):
@@ -943,6 +960,50 @@ def _validate_utf8_no_controls(raw: bytes) -> str:
         raise ProtocolError(f"invalid UTF-8 text: {exc}") from exc
 
 
+def sanitize_utf8_multiline(text: str, max_bytes: int) -> bytes:
+    """Strip control chars except '\\n', normalize line endings, and truncate safely on UTF-8 boundary."""
+    if max_bytes <= 0:
+        return b""
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    cleaned_lines: list[str] = []
+    for raw_line in normalized.split("\n"):
+        line_chars: list[str] = []
+        for ch in raw_line:
+            code = ord(ch)
+            if ch == "\t":
+                line_chars.append(" ")
+                continue
+            if code < 0x20 or code == 0x7F:
+                continue
+            if unicodedata.category(ch).startswith("C"):  # Cc, Cf, Cs, Co, Cn
+                continue
+            line_chars.append(ch)
+        line_clean = " ".join("".join(line_chars).split())
+        if line_clean:
+            cleaned_lines.append(line_clean)
+    cleaned = "\n".join(cleaned_lines)
+    if not cleaned:
+        return b""
+
+    out = bytearray()
+    for ch in cleaned:
+        encoded = ch.encode("utf-8")
+        if len(out) + len(encoded) > max_bytes:
+            break
+        out.extend(encoded)
+    return bytes(out).rstrip(b"\n")
+
+
+def _validate_utf8_multiline(raw: bytes) -> str:
+    for b in raw:
+        if (b < 0x20 and b != 0x0A) or b == 0x7F:
+            raise ProtocolError(f"control byte 0x{b:02x} not allowed in multiline text")
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ProtocolError(f"invalid UTF-8 multiline text: {exc}") from exc
+
+
 # ---------------------------------------------------------------------------
 # TodoSnapshot (durable key 0x0103)
 # ---------------------------------------------------------------------------
@@ -1152,4 +1213,118 @@ def decode_weather_snapshot(data: bytes) -> WeatherSnapshot:
         code=code,
         observed_at=observed_at,
         expires_at=expires_at,
+    )
+
+
+# ---------------------------------------------------------------------------
+# AlertSnapshot (durable key 0x0104)
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class AlertSnapshot:
+    severity: int = ALERT_SEVERITY_NONE  # 0=none, 1=info, 2=advisory, 3=storm
+    wmo_code: int = 0
+    auto_focus: bool = False
+    issued_at: int = 0
+    expires_at: int = 0  # 0 = no expiry
+    title: str = ""
+    body: str = ""
+
+    def is_active(self, now: int) -> bool:
+        if self.severity <= ALERT_SEVERITY_NONE:
+            return False
+        if self.issued_at != 0 and now < self.issued_at - 300:
+            return False
+        if self.expires_at != 0 and now >= self.expires_at:
+            return False
+        return True
+
+    def should_auto_focus(self, now: int) -> bool:
+        return self.auto_focus and self.is_active(now)
+
+
+_ALERT_HEADER_STRUCT = struct.Struct("<BBBBIIBB")  # 14 bytes
+
+
+def encode_alert_snapshot(snapshot: AlertSnapshot) -> bytes:
+    """Encode AlertSnapshot (0x0104) matching note4_alert_sync.h byte-for-byte."""
+    if isinstance(snapshot.severity, bool) or not (
+        ALERT_SEVERITY_NONE <= snapshot.severity <= ALERT_MAX_SEVERITY
+    ):
+        raise ProtocolError(f"invalid alert severity: {snapshot.severity}")
+    if isinstance(snapshot.wmo_code, bool) or snapshot.wmo_code not in VALID_WMO_CODES:
+        raise ProtocolError(f"invalid alert WMO code: {snapshot.wmo_code}")
+    if isinstance(snapshot.issued_at, bool) or not (0 <= snapshot.issued_at <= 0xFFFFFFFF):
+        raise ProtocolError(f"invalid alert issued_at: {snapshot.issued_at}")
+    if isinstance(snapshot.expires_at, bool) or not (0 <= snapshot.expires_at <= 0xFFFFFFFF):
+        raise ProtocolError(f"invalid alert expires_at: {snapshot.expires_at}")
+    if snapshot.expires_at != 0 and snapshot.expires_at <= snapshot.issued_at:
+        raise ProtocolError(
+            f"alert expires_at ({snapshot.expires_at}) must exceed issued_at ({snapshot.issued_at})"
+        )
+
+    title_bytes = sanitize_utf8_text(snapshot.title, ALERT_MAX_TITLE_BYTES)
+    body_bytes = sanitize_utf8_multiline(snapshot.body, ALERT_MAX_BODY_BYTES)
+    flags = ALERT_FLAG_AUTO_FOCUS if snapshot.auto_focus else 0
+    header = _ALERT_HEADER_STRUCT.pack(
+        ALERT_VERSION,
+        snapshot.severity,
+        snapshot.wmo_code,
+        flags,
+        snapshot.issued_at,
+        snapshot.expires_at,
+        len(title_bytes),
+        len(body_bytes),
+    )
+    result = header + title_bytes + body_bytes
+    assert len(result) <= ALERT_MAX_PAYLOAD_BYTES
+    return result
+
+
+def decode_alert_snapshot(data: bytes) -> AlertSnapshot:
+    """Decode and validate AlertSnapshot (0x0104) matching note4_alert_sync.h byte-for-byte."""
+    if len(data) < ALERT_HEADER_BYTES or len(data) > ALERT_MAX_PAYLOAD_BYTES:
+        raise ProtocolError(f"invalid AlertSnapshot length: {len(data)}")
+    (
+        version,
+        severity,
+        wmo_code,
+        flags,
+        issued_at,
+        expires_at,
+        title_len,
+        body_len,
+    ) = _ALERT_HEADER_STRUCT.unpack_from(data, 0)
+
+    if version != ALERT_VERSION:
+        raise ProtocolError(f"unsupported AlertSnapshot version: {version}")
+    if severity > ALERT_MAX_SEVERITY:
+        raise ProtocolError(f"invalid AlertSnapshot severity: {severity}")
+    if wmo_code not in VALID_WMO_CODES:
+        raise ProtocolError(f"invalid AlertSnapshot WMO code: {wmo_code}")
+    if flags & ~ALERT_FLAG_AUTO_FOCUS:
+        raise ProtocolError(f"unknown AlertSnapshot flags: 0x{flags:02x}")
+    if expires_at != 0 and expires_at <= issued_at:
+        raise ProtocolError(
+            f"invalid AlertSnapshot timestamps: issued={issued_at}, expires={expires_at}"
+        )
+    if title_len > ALERT_MAX_TITLE_BYTES:
+        raise ProtocolError(f"invalid AlertSnapshot title_len: {title_len}")
+    if body_len > ALERT_MAX_BODY_BYTES:
+        raise ProtocolError(f"invalid AlertSnapshot body_len: {body_len}")
+    if len(data) != ALERT_HEADER_BYTES + title_len + body_len:
+        raise ProtocolError(
+            f"AlertSnapshot length mismatch: expected {ALERT_HEADER_BYTES + title_len + body_len}, got {len(data)}"
+        )
+
+    title_end = ALERT_HEADER_BYTES + title_len
+    title = _validate_utf8_no_controls(data[ALERT_HEADER_BYTES:title_end])
+    body = _validate_utf8_multiline(data[title_end:])
+    return AlertSnapshot(
+        severity=severity,
+        wmo_code=wmo_code,
+        auto_focus=bool(flags & ALERT_FLAG_AUTO_FOCUS),
+        issued_at=issued_at,
+        expires_at=expires_at,
+        title=title,
+        body=body,
     )

@@ -51,6 +51,7 @@ class Note4BleStatusSensor(SensorEntity):
     def extra_state_attributes(self) -> dict[str, Any]:
         todo_entry = self._manager.state.keys.get(TODO_SYNC_KEY)
         weather_entry = self._manager.state.keys.get(WEATHER_SYNC_KEY)
+        alert_attrs = self._manager.alert_status()
         return {
             "mac": self._manager.mac,
             "companion_id": self._manager.state.companion_id.hex(),
@@ -66,6 +67,11 @@ class Note4BleStatusSensor(SensorEntity):
             "weather_entity": self._manager.weather_entity,
             "weather_revision": weather_entry["revision"] if weather_entry else 0,
             "weather_acked_revision": weather_entry["acked_revision"] if weather_entry else 0,
+            "alert_active": alert_attrs["alert_active"],
+            "alert_severity": alert_attrs["alert_severity"],
+            "alert_title": alert_attrs["alert_title"],
+            "alert_revision": alert_attrs["alert_revision"],
+            "alert_acked_revision": alert_attrs["alert_acked_revision"],
             "last_clock_sync_at": self._manager.state.last_clock_sync_at,
             "last_sync_at": (
                 self._manager.last_sync_at.isoformat() if self._manager.last_sync_at else None

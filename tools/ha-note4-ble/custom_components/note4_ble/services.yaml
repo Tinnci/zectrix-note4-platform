@@ -28,3 +28,54 @@ enroll:
       required: true
       selector:
         text:
+
+send_alert:
+  name: Send Note4 Weather/Fridge Alert
+  description: Push a custom 0x0104 alert interrupt to Note4's Weather/Alert carousel card immediately, or pass severity 0 to clear any active alert.
+  fields:
+    title:
+      name: Title
+      description: Single-line UTF-8 alert heading (max 36 bytes, truncated cleanly on codepoint boundaries).
+      default: ""
+      selector:
+        text:
+    body:
+      name: Body
+      description: Optional 1-2 line advisory text separated by newline (max 72 bytes UTF-8).
+      default: ""
+      selector:
+        text:
+          multiline: true
+    severity:
+      name: Severity
+      description: Alert severity (0=clear/none, 1=info, 2=advisory, 3=storm).
+      default: 2
+      selector:
+        number:
+          min: 0
+          max: 3
+          mode: box
+    wmo_code:
+      name: WMO Weather Icon Code
+      description: Valid WMO weather code controlling the 48x48 card icon (e.g. 95=storm, 61=rain, 73=snow, 0=sun).
+      default: 95
+      selector:
+        number:
+          min: 0
+          max: 99
+          mode: box
+    ttl_minutes:
+      name: TTL (Minutes)
+      description: Alert lifetime in minutes before auto-expiry (0 = no expiry; default 120).
+      default: 120
+      selector:
+        number:
+          min: 0
+          max: 10080
+          mode: box
+    auto_focus:
+      name: Auto-Focus Card
+      description: Automatically switch Note4 to the Weather/Alert card when this alert arrives.
+      default: true
+      selector:
+        boolean:

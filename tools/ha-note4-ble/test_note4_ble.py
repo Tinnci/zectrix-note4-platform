@@ -29,6 +29,12 @@ for _name, _path in (
         sys.modules[_name] = _mod
 
 from custom_components.note4_ble.protocol import (  # noqa: E402
+    ALERT_FLAG_AUTO_FOCUS,
+    ALERT_MAX_BODY_BYTES,
+    ALERT_MAX_PAYLOAD_BYTES,
+    ALERT_MAX_TITLE_BYTES,
+    ALERT_SYNC_KEY,
+    ALERT_VERSION,
     BEACON_FLAG_CLOCK_INVALID,
     BEACON_FLAG_EXTERNAL_POWER,
     BEACON_FLAG_HUB_PSK_PROVISIONED,
@@ -50,8 +56,10 @@ from custom_components.note4_ble.protocol import (  # noqa: E402
     SYNC_TLV_KEY,
     SYNC_TLV_RESULT,
     SYNC_TLV_REVISION,
+    SYNC_TLV_VALUE,
     TODO_SYNC_KEY,
     WEATHER_SYNC_KEY,
+    AlertSnapshot,
     ClockSample,
     ControlMessage,
     FragmentReassembler,
@@ -62,16 +70,20 @@ from custom_components.note4_ble.protocol import (  # noqa: E402
     ProtocolError,
     SyncReply,
     TodoItem,
+    WeatherSnapshot,
     build_hello_frame,
     compute_hub_hmac,
+    decode_alert_snapshot,
     decode_clock_sample,
     decode_frame,
     decode_tlvs,
     decode_todo_snapshot,
+    encode_alert_snapshot,
     encode_frame,
     encode_tlv,
     parse_hub_psk,
     parse_n4hab_beacon,
+    sanitize_utf8_multiline,
 )
 from custom_components.note4_ble.sync_manager import (  # noqa: E402
     DurableSyncState,
@@ -82,6 +94,7 @@ from custom_components.note4_ble.sync_manager import (  # noqa: E402
     parse_ha_todo_items,
     parse_ha_weather_state,
     run_gatt_sync_exchange,
+    synthesize_weather_alert,
 )
 
 
@@ -746,6 +759,459 @@ class TestNote4BleIntegration(unittest.TestCase):
             verified_hmac_tlv[0][4:].hex(),
             "02828d3da5154b984f61f028554a971d219f6bd80c7503cc986f05653a8a75d6",
         )
+
+    def test_alert_0x0104_normative_hex_vector_and_validation(self) -> None:
+        self.assertEqual(ALERT_SYNC_KEY, 0x0104)
+        self.assertEqual(ALERT_VERSION, 1)
+        self.assertEqual(ALERT_FLAG_AUTO_FOCUS, 1)
+        self.assertEqual(ALERT_MAX_TITLE_BYTES, 36)
+        self.assertEqual(ALERT_MAX_BODY_BYTES, 72)
+        self.assertEqual(ALERT_MAX_PAYLOAD_BYTES, 122)
+
+        normative_alert = AlertSnapshot(
+            severity=3,
+            wmo_code=95,
+            auto_focus=True,
+            issued_at=1797169200,
+            expires_at=1797176400,
+            title="雷阵雨提醒 · 静安 11°C",
+            body="出门请带伞\n睡前请关好门窗",
+        )
+        encoded = encode_alert_snapshot(normative_alert)
+        expected_hex = (
+            "01035f0130a01e6b50bc1e6b1f25"
+            "e99bb7e998b5e99ba8e68f90e9869220c2b720e99d99e5ae89203131c2b043"
+            "e587bae997a8e8afb7e5b8a6e4bc9e0ae79da1e5898de8afb7e585b3e5a5bde997a8e7aa97"
+        )
+        self.assertEqual(len(encoded), 82)
+        self.assertEqual(encoded.hex(), expected_hex)
+
+        decoded = decode_alert_snapshot(encoded)
+        self.assertEqual(decoded, normative_alert)
+        self.assertTrue(decoded.is_active(1797169200))
+        self.assertTrue(decoded.should_auto_focus(1797176399))
+        self.assertFalse(decoded.is_active(1797176400))
+        self.assertFalse(decoded.should_auto_focus(1797176400))
+
+        # Clear alert (severity=0, empty title/body, expires_at=0) -> 14 bytes exact
+        clear_alert = AlertSnapshot(
+            severity=0,
+            wmo_code=0,
+            auto_focus=False,
+            issued_at=1797169200,
+            expires_at=0,
+            title="",
+            body="",
+        )
+        clear_raw = encode_alert_snapshot(clear_alert)
+        self.assertEqual(len(clear_raw), 14)
+        self.assertEqual(decode_alert_snapshot(clear_raw), clear_alert)
+        self.assertFalse(clear_alert.is_active(1797169200))
+        self.assertFalse(clear_alert.should_auto_focus(1797169200))
+
+        # Encode validation failures
+        with self.assertRaises(ProtocolError):
+            encode_alert_snapshot(AlertSnapshot(severity=4, wmo_code=95, issued_at=100))
+        with self.assertRaises(ProtocolError):
+            encode_alert_snapshot(AlertSnapshot(severity=2, wmo_code=42, issued_at=100))
+        with self.assertRaises(ProtocolError):
+            encode_alert_snapshot(
+                AlertSnapshot(severity=2, wmo_code=61, issued_at=1000, expires_at=1000)
+            )
+        with self.assertRaises(ProtocolError):
+            encode_alert_snapshot(
+                AlertSnapshot(severity=2, wmo_code=61, issued_at=1000, expires_at=999)
+            )
+
+        # Decode validation failures
+        for bad in (
+            encoded[:-1],                                          # truncated
+            encoded + b"\x00",                                     # trailing byte
+            bytes([2]) + encoded[1:],                              # bad version
+            encoded[:1] + bytes([4]) + encoded[2:],                # bad severity
+            encoded[:2] + bytes([42]) + encoded[3:],               # bad wmo_code
+            encoded[:3] + bytes([0x02]) + encoded[4:],             # reserved flag bit
+            struct.pack("<BBBBIIBB", 1, 2, 61, 1, 1000, 1000, 0, 0),  # expires <= issued
+            struct.pack("<BBBBIIBB", 1, 2, 61, 1, 1000, 2000, 37, 0) + b"a" * 37,  # title > 36
+            struct.pack("<BBBBIIBB", 1, 2, 61, 1, 1000, 2000, 0, 73) + b"a" * 73,  # body > 72
+            struct.pack("<BBBBIIBB", 1, 2, 61, 1, 1000, 2000, 3, 0) + b"a\nb",     # \n in title
+            struct.pack("<BBBBIIBB", 1, 2, 61, 1, 1000, 2000, 0, 3) + b"a\rb",     # \r in body
+            struct.pack("<BBBBIIBB", 1, 2, 61, 1, 1000, 2000, 0, 3) + b"a\x7fb",   # DEL in body
+            struct.pack("<BBBBIIBB", 1, 2, 61, 1, 1000, 2000, 2, 0) + b"\xff\xfe",  # invalid UTF-8
+            struct.pack("<BBBBIIBB", 1, 2, 61, 1, 1000, 2000, 0, 2) + b"\xe9\x9b",  # truncated UTF-8
+        ):
+            with self.assertRaises(ProtocolError):
+                decode_alert_snapshot(bad)
+
+    def test_sanitize_utf8_multiline_truncation_and_controls(self) -> None:
+        # Preserves newline and normalizes CRLF / CR
+        self.assertEqual(
+            sanitize_utf8_multiline("出门请带伞\n睡前请关好门窗", 72),
+            "出门请带伞\n睡前请关好门窗".encode("utf-8"),
+        )
+        self.assertEqual(
+            sanitize_utf8_multiline("  出门请带伞 \r\n\t睡前请关好门窗  ", 72),
+            "出门请带伞\n睡前请关好门窗".encode("utf-8"),
+        )
+        # Strips ASCII control chars (<32 except \n, and 127) and Unicode Cf chars
+        self.assertEqual(
+            sanitize_utf8_multiline("a\x00b\x07c\x1b\n\x7fd\u200be\x01", 72),
+            b"abc\nde",
+        )
+        self.assertEqual(sanitize_utf8_multiline("\x00\x07\r\n  \t \x7f", 72), b"")
+
+        # Safe UTF-8 codepoint-boundary truncation (3-byte CJK chars)
+        truncated_10 = sanitize_utf8_multiline("中中中\n文文文", 10)
+        self.assertLessEqual(len(truncated_10), 10)
+        self.assertEqual(truncated_10.decode("utf-8"), "中中中")  # no dangling \n
+
+        truncated_14 = sanitize_utf8_multiline("中中中\n文文文", 14)
+        self.assertLessEqual(len(truncated_14), 14)
+        self.assertEqual(truncated_14.decode("utf-8"), "中中中\n文")
+
+        truncated_5 = sanitize_utf8_multiline("中中中", 5)
+        self.assertEqual(truncated_5, "中".encode("utf-8"))
+
+        self.assertEqual(sanitize_utf8_multiline("中文", 2), b"")
+        self.assertEqual(sanitize_utf8_multiline("中文", 0), b"")
+
+    def test_synthesize_weather_alert_scenarios(self) -> None:
+        ts = 1797169200
+
+        # 1. Thunderstorm (WMO 95) -> severity 3, auto_focus=True, matches normative 0x0104 vector
+        storm_w = WeatherSnapshot("静安", 110, 95, ts, ts + 10800)
+        storm_alert = synthesize_weather_alert(storm_w, None, {}, now=ts)
+        self.assertEqual(storm_alert.severity, 3)
+        self.assertEqual(storm_alert.wmo_code, 95)
+        self.assertTrue(storm_alert.auto_focus)
+        self.assertEqual(storm_alert.issued_at, ts)
+        self.assertEqual(storm_alert.expires_at, ts + 7200)
+        self.assertEqual(storm_alert.title, "雷阵雨提醒 · 静安 11°C")
+        self.assertEqual(storm_alert.body, "出门请带伞\n睡前请关好门窗")
+        self.assertEqual(
+            encode_alert_snapshot(storm_alert).hex(),
+            "01035f0130a01e6b50bc1e6b1f25"
+            "e99bb7e998b5e99ba8e68f90e9869220c2b720e99d99e5ae89203131c2b043"
+            "e587bae997a8e8afb7e5b8a6e4bc9e0ae79da1e5898de8afb7e585b3e5a5bde997a8e7aa97",
+        )
+
+        # Heavy rain (WMO 65) -> severity 3
+        heavy_rain_w = WeatherSnapshot("静安", 140, 65, ts, ts + 10800)
+        heavy_alert = synthesize_weather_alert(heavy_rain_w, None, {}, now=ts)
+        self.assertEqual(heavy_alert.severity, 3)
+        self.assertTrue(heavy_alert.auto_focus)
+        self.assertIn("强降雨提醒", heavy_alert.title)
+
+        # 2. Raw HA warning/alert/alarm attribute -> severity 3 even if weather code is cloudy
+        cloudy_w = WeatherSnapshot("静安", 180, 3, ts, ts + 10800)
+        warn_alert = synthesize_weather_alert(
+            cloudy_w, None, {"warning": "暴雨黄色预警\n注意防雷防雨"}, now=ts
+        )
+        self.assertEqual(warn_alert.severity, 3)
+        self.assertTrue(warn_alert.auto_focus)
+        self.assertEqual(warn_alert.body, "暴雨黄色预警\n注意防雷防雨")
+
+        # Empty/placeholder warnings must not trigger false alarm
+        no_warn = synthesize_weather_alert(cloudy_w, None, {"warning": "none", "alert": "无"}, now=ts)
+        self.assertEqual(no_warn.severity, 0)
+
+        # 3. Rain (WMO 61) -> severity 2, auto_focus=True
+        rain_w = WeatherSnapshot("静安", 150, 61, ts, ts + 10800)
+        rain_alert = synthesize_weather_alert(rain_w, None, {}, now=ts)
+        self.assertEqual(rain_alert.severity, 2)
+        self.assertEqual(rain_alert.wmo_code, 61)
+        self.assertTrue(rain_alert.auto_focus)
+        self.assertEqual(rain_alert.title, "降雨提醒 · 静安 15°C")
+        self.assertEqual(rain_alert.body, "出门请带伞\n注意路面湿滑")
+        self.assertEqual(rain_alert.expires_at, ts + 7200)
+
+        # Snow (WMO 73) -> severity 2, auto_focus=True
+        snow_w = WeatherSnapshot("静安", -10, 73, ts, ts + 10800)
+        snow_alert = synthesize_weather_alert(snow_w, None, {}, now=ts)
+        self.assertEqual(snow_alert.severity, 2)
+        self.assertTrue(snow_alert.auto_focus)
+        self.assertIn("降雪提醒", snow_alert.title)
+
+        # 4. >= 5.0°C temperature drop -> severity 2, auto_focus=True
+        drop_w = WeatherSnapshot("静安", 150, 0, ts, ts + 10800)
+        drop_alert = synthesize_weather_alert(drop_w, 200, {}, now=ts)
+        self.assertEqual(drop_alert.severity, 2)
+        self.assertEqual(drop_alert.wmo_code, 0)
+        self.assertTrue(drop_alert.auto_focus)
+        self.assertEqual(drop_alert.title, "降温提醒 · 静安 15°C")
+        self.assertEqual(drop_alert.body, "气温骤降\n出门注意添衣")
+
+        # 4.9°C drop does NOT trigger temp drop alert
+        small_drop = synthesize_weather_alert(drop_w, 199, {}, now=ts)
+        self.assertEqual(small_drop.severity, 0)
+        self.assertFalse(small_drop.auto_focus)
+
+        # 5. Sunny clear -> severity 0, auto_focus=False, empty title/body
+        sunny_w = WeatherSnapshot("静安", 220, 0, ts, ts + 10800)
+        clear_alert = synthesize_weather_alert(sunny_w, 210, {}, now=ts)
+        self.assertEqual(clear_alert.severity, 0)
+        self.assertEqual(clear_alert.wmo_code, 0)
+        self.assertFalse(clear_alert.auto_focus)
+        self.assertEqual(clear_alert.title, "")
+        self.assertEqual(clear_alert.body, "")
+        self.assertEqual(clear_alert.expires_at, 0)
+
+        # Long place name still fits within 36 bytes and retains temperature
+        long_place_w = WeatherSnapshot("上海市静安区南京西路街道", 110, 95, ts, ts + 10800)
+        long_alert = synthesize_weather_alert(long_place_w, None, {}, now=ts)
+        self.assertLessEqual(len(long_alert.title.encode("utf-8")), ALERT_MAX_TITLE_BYTES)
+        self.assertIn("11°C", long_alert.title)
+
+    def test_alert_dedup_manual_override_beacon_trigger_and_status(self) -> None:
+        sync_calls: list[dict[str, object]] = []
+
+        class _FakeStates:
+            def __init__(self) -> None:
+                self._map: dict[str, object] = {}
+
+            def set(self, entity_id: str, state: str, attrs: dict[str, object]) -> None:
+                self._map[entity_id] = types.SimpleNamespace(state=state, attributes=attrs)
+
+            def get(self, entity_id: str):
+                return self._map.get(entity_id)
+
+        class _FakeHass:
+            def __init__(self) -> None:
+                self.states = _FakeStates()
+
+            def async_create_task(self, coro):
+                asyncio.run(coro)
+                return types.SimpleNamespace(done=lambda: True)
+
+        hass = _FakeHass()
+        mgr = Note4BleSyncManager(
+            hass,
+            entry_id="test_alert",
+            mac="44:B1:76:AF:F2:42",
+            todo_entities=[],
+            weather_entity="weather.jingan",
+            weather_place="静安",
+            clock_sync_interval=1800,
+        )
+
+        async def _fake_sync(
+            *,
+            force: bool = False,
+            trigger_reason: str = "manual",
+            connect_override: bool = False,
+            refresh_payloads: bool = True,
+        ):
+            sync_calls.append(
+                {
+                    "force": force,
+                    "trigger_reason": trigger_reason,
+                    "connect_override": connect_override,
+                    "refresh_payloads": refresh_payloads,
+                }
+            )
+            return {"ok": True}
+
+        mgr.async_sync = _fake_sync  # type: ignore[method-assign]
+
+        now_ts = int(time.time())
+        mgr.state.update_todo([TodoItem("买牛奶", False, 1)], now=now_ts)
+        mgr.state.mark_acked(TODO_SYNC_KEY, 1)
+        weather = parse_ha_weather_state(
+            "sunny", {"temperature": 22.0, "friendly_name": "静安"}, now=now_ts
+        )
+        assert weather is not None
+        mgr.state.update_weather(weather, now=now_ts)
+        mgr.state.mark_acked(WEATHER_SYNC_KEY, 1)
+        mgr.state.last_clock_sync_at = now_ts
+
+        # 1. New storm alert queued -> 0xFC4E beacon MUST trigger immediate BLE connect
+        storm = AlertSnapshot(
+            severity=3,
+            wmo_code=95,
+            auto_focus=True,
+            issued_at=now_ts,
+            expires_at=now_ts + 7200,
+            title="雷阵雨提醒 · 静安 11°C",
+            body="出门请带伞\n睡前请关好门窗",
+        )
+        self.assertTrue(mgr.state.update_alert(storm, now=now_ts))
+        self.assertFalse(mgr.state.update_alert(storm, now=now_ts + 60))  # content-hash dedup
+
+        status_before_ack = mgr.alert_status(now=now_ts)
+        self.assertTrue(status_before_ack["alert_active"])
+        self.assertEqual(status_before_ack["alert_severity"], 3)
+        self.assertEqual(status_before_ack["alert_title"], "雷阵雨提醒 · 静安 11°C")
+        self.assertEqual(status_before_ack["alert_revision"], 1)
+        self.assertEqual(status_before_ack["alert_acked_revision"], 0)
+
+        raw_beacon = struct.pack(
+            "<BBBBBBI", 1, BEACON_FLAG_HUB_PSK_PROVISIONED, 90, 1, 1, 0, 0x11223344
+        )
+        adv = types.SimpleNamespace(
+            rssi=-58, service_data={N4HAB_BEACON_SERVICE_UUID: raw_beacon}
+        )
+        mgr._handle_advertisement_on_loop(adv)
+        self.assertEqual(len(sync_calls), 1)
+        self.assertIn("beacon_alert_pending", str(sync_calls[-1]["trigger_reason"]))
+
+        # Once acked, identical beacon skips connection (zero-connection idle preserved)
+        mgr.state.mark_acked(ALERT_SYNC_KEY, 1)
+        sync_calls.clear()
+        mgr._handle_advertisement_on_loop(adv)
+        self.assertEqual(sync_calls, [])
+        self.assertEqual(mgr.alert_status(now=now_ts)["alert_acked_revision"], 1)
+
+        # 2. Weather clears -> clear alert rev 2, and sunny->cloudy clear alerts dedup
+        clear_sun = AlertSnapshot(severity=0, wmo_code=0, issued_at=now_ts + 120)
+        clear_cloud = AlertSnapshot(severity=0, wmo_code=3, issued_at=now_ts + 180)
+        self.assertTrue(mgr.state.update_alert(clear_sun, now=now_ts + 120))
+        self.assertFalse(mgr.state.update_alert(clear_cloud, now=now_ts + 180))
+        self.assertFalse(mgr.alert_status(now=now_ts + 180)["alert_active"])
+        self.assertEqual(mgr.alert_status(now=now_ts + 180)["alert_severity"], 0)
+        self.assertEqual(mgr.alert_status(now=now_ts + 180)["alert_title"], "")
+
+        # 3. Manual override via async_send_alert protected until expiry, persists across serialization
+        asyncio.run(
+            mgr.async_send_alert(
+                title="记得关煤气",
+                body="出门前检查厨房\n关闭总阀",
+                severity=3,
+                wmo_code=95,
+                ttl_minutes=60,
+                auto_focus=True,
+                now=now_ts,
+            )
+        )
+        self.assertEqual(len(sync_calls), 1)
+        self.assertEqual(sync_calls[-1]["trigger_reason"], "send_alert")
+        self.assertFalse(sync_calls[-1]["refresh_payloads"])
+        self.assertTrue(mgr.state.is_manual_alert_active(now=now_ts + 1800))
+
+        # Reload state from dict -> manual override still protected before expiry
+        reloaded = DurableSyncState(mgr.state.to_dict())
+        self.assertTrue(reloaded.is_manual_alert_active(now=now_ts + 1800))
+        self.assertFalse(reloaded.update_alert(clear_sun, now=now_ts + 1800, manual=False))
+        self.assertEqual(reloaded.get_alert_snapshot().title, "记得关煤气")  # type: ignore[union-attr]
+
+        # After 60 min expiry -> automatic weather synthesis resumes
+        self.assertFalse(reloaded.is_manual_alert_active(now=now_ts + 3600))
+        self.assertTrue(reloaded.update_alert(clear_sun, now=now_ts + 3600, manual=False))
+        self.assertEqual(reloaded.get_alert_snapshot().severity, 0)  # type: ignore[union-attr]
+
+        # 4. Manual clear via async_send_alert(severity=0) immediately clears active manual alert
+        sync_calls.clear()
+        asyncio.run(mgr.async_send_alert(severity=0, now=now_ts + 100))
+        self.assertEqual(sync_calls[-1]["trigger_reason"], "send_alert_clear")
+        self.assertFalse(mgr.state.is_manual_alert_active(now=now_ts + 100))
+        self.assertFalse(mgr.alert_status(now=now_ts + 100)["alert_active"])
+
+        # 5. Live HA weather refresh tracks 5°C drop without clearing on unchanged refresh
+        hass.states.set("weather.jingan", "sunny", {"temperature": 22.0, "friendly_name": "静安"})
+        asyncio.run(mgr.async_refresh_payloads())
+        self.assertFalse(mgr.alert_status()["alert_active"])
+
+        hass.states.set("weather.jingan", "sunny", {"temperature": 16.0, "friendly_name": "静安"})
+        asyncio.run(mgr.async_refresh_payloads())
+        st_drop = mgr.alert_status()
+        self.assertTrue(st_drop["alert_active"])
+        self.assertEqual(st_drop["alert_severity"], 2)
+        self.assertIn("降温提醒", st_drop["alert_title"])
+
+        # Subsequent unchanged refresh (e.g. from a To-Do edit) keeps the drop alert active
+        asyncio.run(mgr.async_refresh_payloads())
+        self.assertTrue(mgr.alert_status()["alert_active"])
+
+    def test_full_gatt_sync_exchange_weather_todo_and_alert_0x0104(self) -> None:
+        hub_psk = bytes(range(HUB_PSK_SIZE))
+        mac = "44:B1:76:AF:F2:42"
+        boot_nonce = 0x11223344
+        companion_id = bytes(range(0xA0, 0xB0))
+        ts = 1797169200
+        unix_ms = ts * 1000
+        clock = ClockSample(unix_milliseconds=unix_ms, utc_offset_seconds=28800)
+
+        state = DurableSyncState({"companion_id": companion_id.hex()})
+        state.update_todo(
+            [TodoItem("买牛奶", False, 2), TodoItem("收衣服", False, 3)],
+            now=ts,
+        )
+        weather = parse_ha_weather_state(
+            "lightning-rainy", {"temperature": 11.0, "friendly_name": "静安"}, now=ts
+        )
+        assert weather is not None
+        state.update_weather(weather, now=ts)
+        alert = synthesize_weather_alert(weather, None, {}, now=ts)
+        state.update_alert(alert, now=ts)
+
+        reassembler = FragmentReassembler()
+        incoming: asyncio.Queue = asyncio.Queue()
+        received_payloads: dict[int, tuple[int, bytes]] = {}
+        received_order: list[int] = []
+
+        async def mock_note4_write(pkt: bytes) -> None:
+            complete = reassembler.accept(pkt)
+            if complete is None:
+                return
+            frame = decode_frame(complete)
+            if (
+                frame.header.message_class == MessageClass.CONTROL
+                and frame.header.message_type == int(ControlMessage.HELLO)
+            ):
+                await incoming.put(
+                    _make_hello_ack(
+                        frame.header.request_id,
+                        HELLO_ACK_STATUS_OK,
+                        HELLO_ACK_PEER_AUTHORIZED_FLAG,
+                    )
+                )
+            elif frame.header.message_class == MessageClass.DURABLE_STATE:
+                tlvs = {t.field_type: t.value for t in decode_tlvs(frame.payload)}
+                (key,) = struct.unpack("<H", tlvs[SYNC_TLV_KEY])
+                (rev,) = struct.unpack("<I", tlvs[SYNC_TLV_REVISION])
+                value = tlvs[SYNC_TLV_VALUE]
+                received_order.append(key)
+                received_payloads[key] = (rev, value)
+                await incoming.put(
+                    _make_durable_ack(frame.header.sequence, key, rev, SyncReply.ACCEPTED)
+                )
+
+        result = asyncio.run(
+            run_gatt_sync_exchange(
+                mock_note4_write,
+                incoming,
+                state,
+                packet_capacity=20,
+                clock_sample=clock,
+                hub_psk=hub_psk,
+                note4_mac=mac,
+                boot_nonce=boot_nonce,
+            )
+        )
+        self.assertTrue(result["clock_synced"])
+        self.assertEqual(received_order, [WEATHER_SYNC_KEY, TODO_SYNC_KEY, ALERT_SYNC_KEY])
+        self.assertEqual(state.pending_items(), [])
+        self.assertEqual(state.keys[ALERT_SYNC_KEY]["acked_revision"], 1)
+
+        alert_rev, alert_bytes = received_payloads[ALERT_SYNC_KEY]
+        self.assertEqual(alert_rev, 1)
+        self.assertEqual(
+            alert_bytes.hex(),
+            "01035f0130a01e6b50bc1e6b1f25"
+            "e99bb7e998b5e99ba8e68f90e9869220c2b720e99d99e5ae89203131c2b043"
+            "e587bae997a8e8afb7e5b8a6e4bc9e0ae79da1e5898de8afb7e585b3e5a5bde997a8e7aa97",
+        )
+        decoded_alert = decode_alert_snapshot(alert_bytes)
+        self.assertEqual(decoded_alert.severity, 3)
+        self.assertEqual(decoded_alert.wmo_code, 95)
+        self.assertTrue(decoded_alert.auto_focus)
+        self.assertEqual(decoded_alert.title, "雷阵雨提醒 · 静安 11°C")
+        self.assertEqual(decoded_alert.body, "出门请带伞\n睡前请关好门窗")
+
+    def test_services_yaml_contains_send_alert(self) -> None:
+        services_text = (_PKG_DIR / "services.yaml").read_text(encoding="utf-8")
+        self.assertIn("send_alert:", services_text)
+        for field in ("title:", "body:", "severity:", "wmo_code:", "ttl_minutes:", "auto_focus:"):
+            self.assertIn(field, services_text)
 
 
 if __name__ == "__main__":
