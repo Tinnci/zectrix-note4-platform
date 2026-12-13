@@ -109,6 +109,7 @@ private:
     app::ReadingOverview ReadReadingOverview();
     [[noreturn]] void PowerOff();
 #if CONFIG_NOTE4_ENABLE_CONNECTIVITY
+    void UpdateBeaconStatus();
     void LoadEdgeConfiguration();
     bool RunRecoverySyncWindow(bool scheduled_wake);
     bool RefreshEdgeOnWake();
@@ -118,6 +119,7 @@ private:
     int64_t edge_next_sync_at_ = 0;
     bool edge_configuration_valid_ = false;
     bool edge_schedule_failure_ = false;
+    bool low_batt_recovery_ = false;
 #endif
     template <typename Controller> void BindScenes(Controller& controller) {
 #if CONFIG_NOTE4_ENABLE_USB_CLI

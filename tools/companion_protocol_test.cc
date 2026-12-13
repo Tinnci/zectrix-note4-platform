@@ -257,6 +257,24 @@ void TestCompanionIdentityAndHelloAckStatus() {
     assert(DecodeHelloAckStatusValue(status.data(), 3, &decoded_status,
                                      &decoded_flags, &decoded_reason) ==
            ProtocolStatus::kMalformedTlv);
+
+    std::array<uint8_t, note4::companion::kHubHmacTagSize> tag{};
+    for (std::size_t i = 0; i < tag.size(); ++i) tag[i] = static_cast<uint8_t>(i + 0x20);
+    std::array<uint8_t, note4::companion::kHelloHubHmacValueSize> hmac_value{};
+    std::size_t hmac_size = 0;
+    assert(note4::companion::EncodeHelloHubHmacValue(
+               0x11223344U, tag.data(), hmac_value.data(), hmac_value.size(),
+               &hmac_size) == ProtocolStatus::kOk);
+    assert(hmac_size == 36 && hmac_value[0] == 0x44 && hmac_value[3] == 0x11);
+    uint32_t nonce = 0;
+    std::array<uint8_t, note4::companion::kHubHmacTagSize> decoded_tag{};
+    assert(note4::companion::DecodeHelloHubHmacValue(
+               hmac_value.data(), hmac_size, &nonce, decoded_tag.data()) ==
+           ProtocolStatus::kOk);
+    assert(nonce == 0x11223344U && decoded_tag == tag);
+    assert(note4::companion::DecodeHelloHubHmacValue(
+               hmac_value.data(), 35, &nonce, decoded_tag.data()) ==
+           ProtocolStatus::kMalformedTlv);
 }
 
 void TestFragmentation() {

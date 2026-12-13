@@ -18,6 +18,11 @@ void BleLink::Stop() {
         impl_->pairing_authorized = false;
         impl_->connection_handle = kNoConnection;
         impl_->state = BleState::kStopped;
+        impl_->active_boot_nonce = 0;
+        impl_->own_mac_valid = false;
+        impl_->own_mac_be.fill(0);
+        impl_->last_adv_fast_interval = false;
+        impl_->beacon_dirty.store(false, std::memory_order_release);
         impl_->pending_advertise.store(Impl::AdvertiseIntent::kNone,
                                        std::memory_order_release);
     }
@@ -162,6 +167,83 @@ bool BleLink::WithCurrentTransportSession(
                          impl_->session_id == expected_session_id;
     if (current) action();
     return current;
+}
+
+void BleLink::SetHubAuthEnabled(bool enabled) {
+    if (impl_ == nullptr) return;
+    impl_->hub_auth_enabled.store(enabled, std::memory_order_release);
+}
+
+void BleLink::SetBeaconPayload(const companion::N4HabBeacon& beacon,
+                               bool rotate_nonce) {
+    if (impl_ == nullptr) return;
+    bool wake = false;
+    if (impl_->lock != nullptr) {
+        SemaphoreGuard guard(impl_->lock);
+        const bool changed =
+            impl_->beacon_template.version != beacon.version ||
+            impl_->beacon_template.status_flags != beacon.status_flags ||
+            impl_->beacon_template.battery_pct != beacon.battery_pct ||
+            impl_->beacon_template.todo_rev_lo != beacon.todo_rev_lo ||
+            impl_->beacon_template.weather_rev_lo != beacon.weather_rev_lo;
+        impl_->beacon_template = beacon;
+        impl_->beacon_template.boot_nonce = 0;
+        if (rotate_nonce) {
+            impl_->active_boot_nonce = 0;
+        }
+        if (changed || rotate_nonce) {
+            impl_->beacon_dirty.store(true, std::memory_order_release);
+            wake = true;
+        }
+    } else {
+        impl_->beacon_template = beacon;
+        impl_->beacon_template.boot_nonce = 0;
+        if (rotate_nonce) {
+            impl_->active_boot_nonce = 0;
+        }
+    }
+    if (wake) WakeSessionWaiter();
+}
+
+uint32_t BleLink::ActiveBootNonce() const {
+    if (impl_ == nullptr || impl_->lock == nullptr) return 0;
+    SemaphoreGuard guard(impl_->lock);
+    return impl_->active_boot_nonce;
+}
+
+bool BleLink::CopyOwnMacBe(std::array<uint8_t, 6>* mac_be) const {
+    if (impl_ == nullptr || mac_be == nullptr || impl_->lock == nullptr) {
+        return false;
+    }
+    SemaphoreGuard guard(impl_->lock);
+    if (!impl_->own_mac_valid) return false;
+    *mac_be = impl_->own_mac_be;
+    return true;
+}
+
+bool BleLink::ConsumeBootNonceInTransportSession(
+    uint32_t expected_session_id, uint32_t expected_nonce,
+    const std::function<void()>& action) {
+    if (impl_ == nullptr || impl_->lock == nullptr || expected_nonce == 0) {
+        return false;
+    }
+    SemaphoreGuard guard(impl_->lock);
+    const bool match = impl_->state == BleState::kTransportReady &&
+                       impl_->session_id == expected_session_id &&
+                       impl_->active_boot_nonce == expected_nonce;
+    if (match) {
+        impl_->active_boot_nonce = 0;
+        if (action) action();
+    }
+    return match;
+}
+
+void BleLink::InvalidateBootNonceForSession(uint32_t expected_session_id) {
+    if (impl_ == nullptr || impl_->lock == nullptr) return;
+    SemaphoreGuard guard(impl_->lock);
+    if (impl_->session_id == expected_session_id) {
+        impl_->active_boot_nonce = 0;
+    }
 }
 
 }  // namespace note4::connectivity

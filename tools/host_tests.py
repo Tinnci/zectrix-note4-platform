@@ -21,7 +21,7 @@ SUITES = {
     ),
     "connectivity": (
         "companion-identity", "companion-protocol", "connectivity-policy", "connectivity-settings",
-        "enrollment-ndef", "pairing-bootstrap", "radio-arbiter", "resource-client",
+        "enrollment-ndef", "hub-auth", "pairing-bootstrap", "radio-arbiter", "resource-client",
         "resource-gateway", "sync-engine", "wifi-backend", "wifi-http", "edge-display",
     ),
     "ui": ("display-service", "display-state", "digit-font", "reader", "reader-font", "sleep-cover", "utilities"),

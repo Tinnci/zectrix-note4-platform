@@ -32,7 +32,7 @@ struct ConnectivityInspection {
     int8_t rssi = -127;
     uint8_t mode = 0;
     bool encrypted = false, authenticated = false, bonded = false, authorized = false;
-    bool negotiated = false, pairing = false, transfer = false, busy = false;
+    bool negotiated = false, pairing = false, transfer = false, busy = false, hub_psk = false;
     bool rssi_valid = false, mac_valid = false;
     uint8_t policy = 0, minimum_battery = 20;
     bool credentials = false, background = false, remote_display = false, bthome = false, config_valid = false;

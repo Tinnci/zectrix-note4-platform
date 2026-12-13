@@ -25,6 +25,7 @@
 #include "services/gap/ble_svc_gap.h"
 #include "services/gatt/ble_svc_gatt.h"
 #include "note4_companion_protocol.h"
+#include "note4_hub_auth.h"
 
 #include "note4_log_event.h"
 
@@ -134,10 +135,17 @@ struct BleLink::Impl {
     SemaphoreHandle_t advertise_mutex = nullptr;
     std::atomic<AdvertiseIntent> pending_advertise{AdvertiseIntent::kNone};
     std::atomic<int32_t> advertise_window_ms{kDefaultPairingWindowMs};
+    std::atomic<bool> hub_auth_enabled{false};
+    std::atomic<bool> beacon_dirty{false};
     BleState state = BleState::kStopped;
     bool initialized = false;
     bool telemetry_only = false;
     std::array<uint8_t, 12> telemetry{};
+    companion::N4HabBeacon beacon_template{};
+    uint32_t active_boot_nonce = 0;
+    bool last_adv_fast_interval = false;
+    std::array<uint8_t, 6> own_mac_be{};
+    bool own_mac_valid = false;
     bool synchronized = false;
     bool pairing_requested = false;
     bool pairing_authorized = false;
@@ -211,12 +219,67 @@ struct BleLink::Impl {
         xSemaphoreGive(session_event);
     }
 
+    static uint32_t GenerateNonZeroNonce() {
+        uint32_t nonce = 0;
+        do {
+            nonce = esp_random();
+        } while (nonce == 0);
+        return nonce;
+    }
+
+    bool WantFastReconnectIntervalLocked() const {
+        return (beacon_template.status_flags &
+                (companion::kBeaconFlagClockInvalid |
+                 companion::kBeaconFlagLowBattRecovery)) != 0;
+    }
+
+    std::array<uint8_t, companion::kN4HabBeaconServiceDataSize> BuildBeaconServiceData(
+        bool ensure_nonce) {
+        companion::N4HabBeacon snapshot{};
+        {
+            SemaphoreGuard guard(lock);
+            if (ensure_nonce && active_boot_nonce == 0) {
+                active_boot_nonce = GenerateNonZeroNonce();
+            }
+            snapshot = beacon_template;
+            snapshot.boot_nonce = active_boot_nonce;
+        }
+        std::array<uint8_t, companion::kN4HabBeaconServiceDataSize> encoded{};
+        companion::EncodeN4HabBeaconServiceData(snapshot, encoded.data());
+        return encoded;
+    }
+
+    int SetBeaconScanResponse() {
+        const auto svc_data = BuildBeaconServiceData(true);
+        ble_hs_adv_fields response{};
+        response.name = reinterpret_cast<uint8_t*>(
+            const_cast<char*>(kDeviceName));
+        response.name_len = sizeof(kDeviceName) - 1;
+        response.name_is_complete = 1;
+        response.svc_data_uuid16 = svc_data.data();
+        response.svc_data_uuid16_len = svc_data.size();
+        const int result = ble_gap_adv_rsp_set_fields(&response);
+        if (result != 0) {
+            NOTE4_LOGW(kTag, "advertising_failed", "step=scan_response error=%d", result);
+        }
+        return result;
+    }
+
+    int UpdateScanResponse() {
+        if (advertise_mutex == nullptr) return BLE_HS_EBUSY;
+        SemaphoreGuard adv_guard(advertise_mutex);
+        if (!synchronized || telemetry_only) return 0;
+        return SetBeaconScanResponse();
+    }
+
     // Runs outside the NimBLE host task, typically from the session owner.
     // Re-checks state before touching GAP so a stale deferred request cannot
     // restart advertising after a newer connection has already been made.
     void ProcessAdvertiseRequest() {
         AdvertiseIntent intent = AdvertiseIntent::kNone;
         int32_t window_ms = kDefaultPairingWindowMs;
+        bool refresh_beacon = false;
+        bool fast_interval_changed = false;
         const char* skip_reason = nullptr;
         {
             SemaphoreGuard guard(lock);
@@ -229,6 +292,12 @@ struct BleLink::Impl {
                 skip_reason = "fault";
             } else if (connection_handle != kNoConnection) {
                 skip_reason = "connected";
+            } else if (!telemetry_only &&
+                       beacon_dirty.exchange(false, std::memory_order_acq_rel)) {
+                refresh_beacon = true;
+                fast_interval_changed =
+                    state == BleState::kAdvertising &&
+                    WantFastReconnectIntervalLocked() != last_adv_fast_interval;
             }
         }
 
@@ -239,12 +308,24 @@ struct BleLink::Impl {
             }
             return;
         }
-        if (intent == AdvertiseIntent::kNone) return;
-        if (ble_gap_adv_active()) {
-            NOTE4_LOGI(kTag, "advertising_skipped", "reason=already_active");
+        if (intent != AdvertiseIntent::kNone) {
+            if (ble_gap_adv_active()) {
+                NOTE4_LOGI(kTag, "advertising_skipped", "reason=already_active");
+                if (refresh_beacon) UpdateScanResponse();
+                return;
+            }
+            Advertise(intent == AdvertiseIntent::kPairing, window_ms);
             return;
         }
-        Advertise(intent == AdvertiseIntent::kPairing, window_ms);
+        if (refresh_beacon && ble_gap_adv_active()) {
+            if (fast_interval_changed) {
+                if (ble_gap_adv_stop() == 0) {
+                    Advertise(false, kDefaultPairingWindowMs);
+                }
+            } else {
+                UpdateScanResponse();
+            }
+        }
     }
 
     static int Access(uint16_t connection, uint16_t attribute,
@@ -254,9 +335,14 @@ struct BleLink::Impl {
             return BLE_ATT_ERR_UNLIKELY;
         }
         ble_gap_conn_desc descriptor{};
-        if (ble_gap_conn_find(connection, &descriptor) != 0 ||
-            !descriptor.sec_state.encrypted ||
-            !descriptor.sec_state.authenticated || !descriptor.sec_state.bonded) {
+        if (ble_gap_conn_find(connection, &descriptor) != 0) {
+            return BLE_ATT_ERR_INSUFFICIENT_AUTHEN;
+        }
+        const bool link_secured = descriptor.sec_state.encrypted &&
+                                  descriptor.sec_state.authenticated &&
+                                  descriptor.sec_state.bonded;
+        if (!link_secured &&
+            !instance->hub_auth_enabled.load(std::memory_order_acquire)) {
             return BLE_ATT_ERR_INSUFFICIENT_AUTHEN;
         }
         const uint16_t packet_size = OS_MBUF_PKTLEN(context->om);
@@ -275,6 +361,11 @@ struct BleLink::Impl {
             SemaphoreGuard guard(instance->lock, 0);
             if (!guard.locked()) {
                 return BLE_ATT_ERR_INSUFFICIENT_RES;
+            }
+            if (!link_secured &&
+                (instance->pairing_authorized ||
+                 !instance->hub_auth_enabled.load(std::memory_order_acquire))) {
+                return BLE_ATT_ERR_INSUFFICIENT_AUTHEN;
             }
             const companion::ProtocolStatus status =
                 instance->reassembler.Accept(packet.data(), copied);
@@ -330,13 +421,30 @@ struct BleLink::Impl {
             OnReset(0);
             return;
         }
+        std::array<uint8_t, 6> addr_le{};
+        std::array<uint8_t, 6> addr_be{};
+        const uint8_t copy_type = (address_type == BLE_OWN_ADDR_PUBLIC)
+            ? BLE_ADDR_PUBLIC
+            : BLE_ADDR_RANDOM;
+        const bool mac_ok =
+            ble_hs_id_copy_addr(copy_type, addr_le.data(), nullptr) == 0;
+        if (mac_ok) {
+            companion::ReverseMacBytes(addr_le.data(), addr_be.data());
+        }
         bool start_pairing = false;
         {
             SemaphoreGuard guard(instance->lock);
             instance->own_address_type = address_type;
+            instance->own_mac_be = addr_be;
+            instance->own_mac_valid = mac_ok;
             instance->synchronized = true;
             if (instance->state != BleState::kFault) instance->state = BleState::kIdle;
             start_pairing = instance->pairing_requested;
+        }
+        if (mac_ok) {
+            NOTE4_LOGI(kTag, "ble_addr_ready", "mac=%02x:%02x:%02x:%02x:%02x:%02x",
+                       addr_be[0], addr_be[1], addr_be[2],
+                       addr_be[3], addr_be[4], addr_be[5]);
         }
         xSemaphoreGive(instance->session_event);
         instance->RequestAdvertise(start_pairing, kDefaultPairingWindowMs);
@@ -373,6 +481,14 @@ struct BleLink::Impl {
                 NOTE4_LOGI(kTag, "connected", "session=%lu", static_cast<unsigned long>(session));
                 if (!pairing_authorized &&
                     !IsBondedPeer(event->connect.conn_handle)) {
+                    if (instance->hub_auth_enabled.load(std::memory_order_acquire)) {
+                        // Allow non-bonded N4-HAB v1 hubs to reach GATT Hello
+                        // without SMP pairing popups; strict HMAC-SHA256
+                        // verification is enforced in ConnectivityService.
+                        NOTE4_LOGI(kTag, "hub_candidate_connected", "session=%lu",
+                                   static_cast<unsigned long>(session));
+                        return 0;
+                    }
                     NOTE4_LOGW(kTag, "connection_rejected", "session=%lu reason=untrusted_peer",
                                static_cast<unsigned long>(session));
                     ble_gap_terminate(event->connect.conn_handle,
@@ -403,6 +519,9 @@ struct BleLink::Impl {
                     instance->encrypted = false;
                     instance->authenticated = false;
                     instance->bonded = false;
+                    // Rotate boot_nonce after every disconnect to prevent replay.
+                    instance->active_boot_nonce = 0;
+                    instance->beacon_dirty.store(false, std::memory_order_release);
                 }
                 xSemaphoreGive(instance->session_event);
                 NOTE4_LOGI(kTag, "disconnected", "session=%lu reason=%d",
@@ -482,6 +601,11 @@ struct BleLink::Impl {
                             instance->state = instance->subscribed
                                 ? BleState::kTransportReady
                                 : BleState::kConnectedSecured;
+                        } else if (!instance->pairing_authorized &&
+                                   instance->hub_auth_enabled.load(std::memory_order_acquire)) {
+                            instance->state = instance->subscribed
+                                ? BleState::kTransportReady
+                                : BleState::kConnectedUnsecured;
                         }
                     }
                     xSemaphoreGive(instance->session_event);
@@ -561,40 +685,60 @@ struct BleLink::Impl {
         }
         ble_hs_adv_fields fields{};
         fields.flags = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP;
-        fields.name = reinterpret_cast<uint8_t*>(
-            const_cast<char*>(kDeviceName));
-        fields.name_len = sizeof(kDeviceName) - 1;
-        fields.name_is_complete = 1;
         if (telemetry_only) {
+            fields.name = reinterpret_cast<uint8_t*>(
+                const_cast<char*>(kDeviceName));
+            fields.name_len = sizeof(kDeviceName) - 1;
+            fields.name_is_complete = 1;
             fields.svc_data_uuid16 = telemetry.data();
             fields.svc_data_uuid16_len = telemetry.size();
+        } else {
+            // Primary ADV carries Flags (3B) + 128-bit Companion UUID (18B) = 21B.
+            fields.uuids128 = const_cast<ble_uuid128_t*>(&kServiceUuid);
+            fields.num_uuids128 = 1;
+            fields.uuids128_is_complete = 1;
         }
         int result = ble_gap_adv_set_fields(&fields);
         if (result != 0) {
             NOTE4_LOGW(kTag, "advertising_failed", "step=fields error=%d", result);
             return result;
         }
-        ble_hs_adv_fields response{};
-        response.uuids128 = telemetry_only ? nullptr : const_cast<ble_uuid128_t*>(&kServiceUuid);
-        response.num_uuids128 = telemetry_only ? 0 : 1;
-        response.uuids128_is_complete = 1;
-        result = ble_gap_adv_rsp_set_fields(&response);
-        if (result != 0) {
-            NOTE4_LOGW(kTag, "advertising_failed", "step=scan_response error=%d", result);
-            return result;
+        if (telemetry_only) {
+            ble_hs_adv_fields response{};
+            result = ble_gap_adv_rsp_set_fields(&response);
+            if (result != 0) {
+                NOTE4_LOGW(kTag, "advertising_failed", "step=scan_response error=%d", result);
+                return result;
+            }
+        } else {
+            // Scan Response carries Complete Name "Note4" (7B) + 0xFC4E N4-HAB v1
+            // Service Data (14B) = 21B (within the 31-byte legacy BLE budget).
+            result = SetBeaconScanResponse();
+            if (result != 0) return result;
         }
-        // Reconnect advertising is intentionally non-pairable general
-        // discoverability: any central may connect, but encryption and
-        // bonding are required, and a new pairing only succeeds inside
-        // the local pairing window. This is not a whitelist/directed
-        // advertisement.
+        bool fast_reconnect = false;
+        {
+            SemaphoreGuard state_guard(lock);
+            fast_reconnect = !pairing && !telemetry_only && WantFastReconnectIntervalLocked();
+        }
+        // Reconnect advertising is non-pairable general discoverability: bonded
+        // companions encrypt via SMP, while N4-HAB v1 hubs authenticate via
+        // HMAC-SHA256 over the active boot_nonce when hub_psk is provisioned.
         ble_gap_adv_params parameters{};
         parameters.conn_mode = telemetry_only ? BLE_GAP_CONN_MODE_NON : BLE_GAP_CONN_MODE_UND;
         parameters.disc_mode = BLE_GAP_DISC_MODE_GEN;
-        // Advertising intervals are in 0.625 ms units: pairing 160-240
-        // units (100-150 ms), reconnect 2560-3200 units (1.6-2.0 s).
-        parameters.itvl_min = pairing || telemetry_only ? 0x00a0 : 0x0a00;
-        parameters.itvl_max = pairing || telemetry_only ? 0x00f0 : 0x0c80;
+        // Advertising intervals in 0.625 ms units: pairing/telemetry 100-150 ms,
+        // recovery/clock-invalid reconnect 200-300 ms, idle reconnect 1.6-2.0 s.
+        if (pairing || telemetry_only) {
+            parameters.itvl_min = 0x00a0;
+            parameters.itvl_max = 0x00f0;
+        } else if (fast_reconnect) {
+            parameters.itvl_min = 0x0140;
+            parameters.itvl_max = 0x01e0;
+        } else {
+            parameters.itvl_min = 0x0a00;
+            parameters.itvl_max = 0x0c80;
+        }
         const int32_t duration = telemetry_only ? 2000 : pairing ? pairing_window_ms
                                          : kReconnectAdvertisingForever;
         result = ble_gap_adv_start(own_address_type, nullptr, duration,
@@ -603,6 +747,7 @@ struct BleLink::Impl {
             {
                 SemaphoreGuard state_guard(lock);
                 state = pairing ? BleState::kPairing : BleState::kAdvertising;
+                last_adv_fast_interval = fast_reconnect;
             }
             NOTE4_LOGI(kTag, "advertising_started", "mode=%s duration_ms=%ld",
                        note4::log::Token(telemetry_only ? "bthome"

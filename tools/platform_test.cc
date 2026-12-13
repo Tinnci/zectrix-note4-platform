@@ -301,6 +301,10 @@ namespace note4::connectivity {
 struct ConnectivityService::Impl {};
 void ConnectivityService::SetNfcService(nfc::NfcService*) {}
 void ConnectivityService::SetStorageService(storage::StorageService*) {}
+void ConnectivityService::SetBeaconStatus(bool, bool) {}
+ConnectivityResult ConnectivityService::SetHubPsk(const uint8_t[companion::kHubPskSize]) { return ConnectivityResult::kOk; }
+ConnectivityResult ConnectivityService::ClearHubPsk() { return ConnectivityResult::kOk; }
+bool ConnectivityService::HasHubPsk() const { return false; }
 esp_err_t ConnectivityService::LoadEdgeSettings(EdgeSettings* settings) const { *settings = {}; return ESP_OK; }
 esp_err_t ConnectivityService::ConfigureEdgeSettings(const EdgeSettings&) { return ESP_OK; }
 esp_err_t ConnectivityService::ConfigureEdgeToken(const char*) { return ESP_OK; }

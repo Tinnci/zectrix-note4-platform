@@ -6,6 +6,7 @@
 #include <functional>
 
 #include "note4_connectivity_policy.h"
+#include "note4_hub_auth.h"
 
 namespace note4::connectivity {
 
@@ -90,6 +91,19 @@ public:
     // session changed or is not ready; action is not invoked in that case.
     bool WithCurrentTransportSession(uint32_t expected_session_id,
                                      const std::function<void()>& action);
+
+    // N4-HAB v1 hub-auth and 0xFC4E status beacon controls.
+    void SetHubAuthEnabled(bool enabled);
+    void SetBeaconPayload(const companion::N4HabBeacon& beacon,
+                          bool rotate_nonce = false);
+    uint32_t ActiveBootNonce() const;
+    bool CopyOwnMacBe(std::array<uint8_t, 6>* mac_be) const;
+    // Atomically checks and consumes active_boot_nonce inside the link lock
+    // while expected_session_id is still transport-ready, then runs action.
+    bool ConsumeBootNonceInTransportSession(
+        uint32_t expected_session_id, uint32_t expected_nonce,
+        const std::function<void()>& action);
+    void InvalidateBootNonceForSession(uint32_t expected_session_id);
 
 private:
     bool ReadSnapshot(BleSnapshot* snapshot, bool wait) const;
