@@ -3,6 +3,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 
 #include "note4_companion_protocol.h"
 #include "note4_resource_client.h"
@@ -99,9 +100,26 @@ public:
     // request. Radio policy treats an invalid battery sample conservatively.
     void UpdatePower(const power::PowerSnapshot& power,
         companion::ProductPowerState state = companion::ProductPowerState::kActive);
-    // Publishes clock/recovery status flags into the 0xFC4E N4-HAB v1 BLE beacon.
+    // Publishes clock/recovery status flags into the 0xFC4E N4-HAB v2 BLE beacon.
     void SetBeaconStatus(bool clock_valid, bool low_batt_recovery);
-    // Provisions or clears the 32-byte N4-HAB v1 pre-shared key ("hub_psk" in NVS).
+    // Publishes live UI & audio flags into the 0xFC4E v2 Primary ADV beacon.
+    void SetUiBeaconTelemetry(uint8_t active_card, bool audio_muted,
+                              bool quiet_hours_active, bool timer_active);
+    // Opens a short high-frequency beacon burst (100-200 ms) flagging user sync.
+    void PulseButtonSyncBeacon(uint32_t duration_ms = 10000);
+    // Ambient speaker command/stream mailbox populated from authorized BLE RPCs.
+    struct AudioCommand {
+        enum class Kind : uint8_t { kNone = 0, kPlayChime, kSetMute, kPlayAdpcm };
+        Kind kind = Kind::kNone;
+        uint8_t chime_id = 0;
+        uint8_t volume = 70;
+        bool ignore_quiet_hours = false;
+        bool muted = false;
+        std::unique_ptr<uint8_t[]> adpcm_data;
+        std::size_t adpcm_size = 0;
+    };
+    bool TakeAudioCommand(AudioCommand* command);
+    // Provisions or clears the 32-byte N4-HAB v1/v2 pre-shared key ("hub_psk" in NVS).
     ConnectivityResult SetHubPsk(const uint8_t key[companion::kHubPskSize]);
     ConnectivityResult ClearHubPsk();
     bool HasHubPsk() const;

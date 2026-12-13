@@ -130,5 +130,17 @@ int main() {
     assert(std::strcmp(clock_todo.sync_source.data(), "BLE") == 0);
     assert(CalendarForSleep(clock_todo.clock).valid);
 
+    // Power-smart StickerRefreshDelayUs cadence tests (quiet 22:30-07:30, peak 1m, midday 5m).
+    const time::ClockSnapshot quiet_2310{{2026, 12, 13, 0, 23, 10, 0}, time::ClockSource::System};
+    assert(StickerRefreshDelayUs(quiet_2310) == 50ULL * 60ULL * 1000000ULL);
+    const time::ClockSnapshot quiet_0710{{2026, 12, 13, 0, 7, 10, 0}, time::ClockSource::System};
+    assert(StickerRefreshDelayUs(quiet_0710) == 20ULL * 60ULL * 1000000ULL);
+    const time::ClockSnapshot peak_0815{{2026, 12, 13, 0, 8, 15, 20}, time::ClockSource::System};
+    assert(StickerRefreshDelayUs(peak_0815) == 40ULL * 1000000ULL);
+    const time::ClockSnapshot midday_1202{{2026, 12, 13, 0, 12, 2, 0}, time::ClockSource::System};
+    assert(StickerRefreshDelayUs(midday_1202) == 3ULL * 60ULL * 1000000ULL);
+    // Active kitchen timer overrides longer midday sleep delay.
+    assert(StickerRefreshDelayUs(midday_1202, 45) == 45ULL * 1000000ULL);
+
     std::puts("PASS: sleep calendar, ClockTodo & Sticker Carousel snapshot, stable daily quotes, cover choices and deferred preview navigation.");
 }

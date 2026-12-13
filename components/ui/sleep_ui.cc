@@ -431,24 +431,174 @@ void DrawNextReminderLine(Canvas& canvas, const SleepCoverSnapshot& snapshot,
     }
 }
 
+void DrawStickerCheckbox(Canvas& canvas, int x, int y, bool completed, uint8_t priority);
+
+void FormatTimerMmSs(uint32_t seconds, char* out, std::size_t out_size) {
+    const unsigned mins = static_cast<unsigned>(seconds / 60U);
+    const unsigned secs = static_cast<unsigned>(seconds % 60U);
+    if (mins >= 60U) {
+        std::snprintf(out, out_size, "%u:%02u:%02u", mins / 60U, mins % 60U, secs);
+    } else {
+        std::snprintf(out, out_size, "%02u:%02u", mins, secs);
+    }
+}
+
+void DrawTelemetryWhisper(Canvas& canvas, const SleepCoverSnapshot& snapshot, int right_x, int y) {
+    char info[48]{};
+    const bool has_temp = snapshot.panel_temp_deci_c != -32768 &&
+                          snapshot.panel_temp_deci_c >= -400 &&
+                          snapshot.panel_temp_deci_c <= 850;
+    const bool has_batt = snapshot.power.battery_valid && !snapshot.power.battery_absent;
+    const unsigned pct = has_batt ? std::min<unsigned>(snapshot.power.battery_percent, 100U) : 0U;
+    const char* mute_tag = snapshot.audio_muted ? " [M]" : "";
+    if (has_temp && has_batt) {
+        std::snprintf(info, sizeof(info), "%d%s %u%%%s",
+                      RoundedCelsius(snapshot.panel_temp_deci_c), kDegreeCelsius, pct, mute_tag);
+    } else if (has_batt) {
+        std::snprintf(info, sizeof(info), "%u%%%s", pct, mute_tag);
+    } else if (has_temp) {
+        std::snprintf(info, sizeof(info), "%d%s%s",
+                      RoundedCelsius(snapshot.panel_temp_deci_c), kDegreeCelsius, mute_tag);
+    } else if (snapshot.audio_muted) {
+        std::snprintf(info, sizeof(info), "[M]");
+    }
+    if (info[0] != '\0') {
+        const int w = canvas.TextWidth(info);
+        note4::ui::DrawUtf8Line(canvas, right_x - w, y, info, w);
+    }
+}
+
+void DrawStickerCardClockLandscape(Canvas& canvas, const SleepCoverSnapshot& snapshot,
+                                   const SleepCalendar& calendar) {
+    // Hardware-accurate 4:3 (400 x 300, 120 PPI) editorial refrigerator layout:
+    //   Top-left:  68px geometric HH:MM + date line below
+    //   Top-right: 48x48 weather icon + bold temp + place/condition
+    //   Middle:    1px architectural hairline rule
+    //   Bottom-left:  Top 3 crisp CJK To-Do checkboxes (or alert/quote)
+    //   Bottom-right: Dynamic high-contrast HA status pill / timer + dots & telemetry
+    DrawStickerClock(canvas, 118, 20, snapshot.clock.value, calendar.valid);
+
+    char date_line[48]{};
+    FormatDateLine(snapshot, calendar, date_line, sizeof(date_line));
+    note4::ui::DrawUtf8Line(canvas, 20, 100, date_line, 212);
+
+    if (snapshot.has_weather) {
+        const WeatherIcon icon = WeatherIconForWmo(snapshot.weather_code);
+        DrawBitmapMsb(canvas, 330, 18, note4::ui::kWeatherIcon48Size,
+                      note4::ui::kWeatherIcon48Size,
+                      note4::ui::kWeatherIcons48[static_cast<std::size_t>(icon)],
+                      note4::ui::kWeatherIcon48Stride);
+        char temp_buf[16]{};
+        std::snprintf(temp_buf, sizeof(temp_buf), "%d%s",
+                      RoundedCelsius(snapshot.weather_deci_celsius), kDegreeCelsius);
+        const int temp_w = canvas.TextWidth(temp_buf);
+        note4::ui::DrawUtf8Line(canvas, 382 - temp_w, 72, temp_buf, temp_w, false, TextStyle::Bold);
+
+        auto place = snapshot.weather_place;
+        place.back() = '\0';
+        char loc_buf[64]{};
+        const char* cond = Tr(WeatherConditionText(snapshot.weather_code));
+        if (place[0] != '\0') {
+            std::snprintf(loc_buf, sizeof(loc_buf), "%s%s%s", place.data(), kMidDot, cond);
+        } else {
+            std::snprintf(loc_buf, sizeof(loc_buf), "%s", cond);
+        }
+        const int loc_w = std::min(canvas.TextWidth(loc_buf), 150);
+        note4::ui::DrawUtf8Line(canvas, 382 - loc_w, 98, loc_buf, 150);
+    } else {
+        DrawMiniBattery(canvas, 384, 18, snapshot.power);
+    }
+
+    canvas.Line(18, 132, 381, 132);
+
+    // Bottom-left: Top 3 CJK checklist items (actionable without button presses).
+    const unsigned todo_count = snapshot.has_todo
+        ? std::min<unsigned>(snapshot.todo.item_count, 3U) : 0U;
+    if (todo_count > 0) {
+        for (unsigned i = 0; i < todo_count; ++i) {
+            const auto& item = snapshot.todo.items[i];
+            const int row_y = 148 + static_cast<int>(i) * 32;
+            DrawStickerCheckbox(canvas, 18, row_y, item.completed, item.priority);
+            auto text = item.text;
+            text.back() = '\0';
+            const int max_row_w = snapshot.has_pill ? 196 : 338;
+            note4::ui::DrawUtf8Line(canvas, 40, row_y, text.data(), max_row_w);
+            if (item.completed) {
+                const int strike_w = std::min(canvas.TextWidth(text.data()), max_row_w);
+                if (strike_w > 0) {
+                    canvas.Line(40, row_y + 8, 40 + strike_w - 1, row_y + 8, true);
+                }
+            }
+        }
+    } else if (snapshot.has_alert && snapshot.alert.title[0] != '\0') {
+        auto title = snapshot.alert.title;
+        title.back() = '\0';
+        note4::ui::DrawUtf8Line(canvas, 18, 158, title.data(), 220, false, TextStyle::Bold);
+        auto body = snapshot.alert.body;
+        body.back() = '\0';
+        if (body[0] != '\0') {
+            note4::ui::DrawUtf8Line(canvas, 18, 186, body.data(), 220);
+        }
+    } else {
+        const auto& quote = QuoteForSleep(calendar);
+        note4::ui::DrawUtf8Line(canvas, 18, 158, Tr(quote.first_text, quote.first), 220);
+        note4::ui::DrawUtf8Line(canvas, 18, 184, Tr(quote.second_text, quote.second), 220);
+    }
+
+    // Bottom-right: Dynamic HA status pill / active countdown timer (0x0105).
+    if (snapshot.has_pill) {
+        char pill_label[64]{};
+        auto pill_text = snapshot.pill.text;
+        pill_text.back() = '\0';
+        if (snapshot.pill.has_timer && snapshot.pill.timer_remaining_s > 0) {
+            char rem[16]{};
+            FormatTimerMmSs(snapshot.pill.timer_remaining_s, rem, sizeof(rem));
+            if (pill_text[0] != '\0') {
+                std::snprintf(pill_label, sizeof(pill_label), "%s %s", pill_text.data(), rem);
+            } else {
+                std::snprintf(pill_label, sizeof(pill_label), "%s", rem);
+            }
+        } else {
+            std::snprintf(pill_label, sizeof(pill_label), "%s", pill_text.data());
+        }
+        if (pill_label[0] != '\0') {
+            const int max_pw = 152;
+            const int tw = std::min(canvas.TextWidth(pill_label), max_pw - 16);
+            const int pw = std::max(48, tw + 18);
+            const int px = 382 - pw;
+            const int py = 204;
+            DrawRoundedPill(canvas, px, py, pw, 28, snapshot.pill.inverted, true);
+            note4::ui::DrawUtf8Line(canvas, px + 9, py + 6, pill_label, pw - 16,
+                                    snapshot.pill.inverted);
+        }
+    }
+
+    // Quiet bottom strip: carousel dots left-center, indoor temp + battery right.
+    DrawCarouselDots(canvas, 0);
+    DrawTelemetryWhisper(canvas, snapshot, 382, 266);
+}
+
 void DrawStickerCardClock(Canvas& canvas, const SleepCoverSnapshot& snapshot, const SleepCalendar& calendar) {
-    const bool portrait = canvas.portrait();
+    if (!canvas.portrait()) {
+        DrawStickerCardClockLandscape(canvas, snapshot, calendar);
+        return;
+    }
     const int cx = canvas.width() / 2;
     const int max_w = canvas.width() - 36;
 
     DrawTopStrip(canvas, snapshot, calendar, false, false);
-    DrawStickerClock(canvas, cx, portrait ? 76 : 42, snapshot.clock.value, calendar.valid);
+    DrawStickerClock(canvas, cx, 76, snapshot.clock.value, calendar.valid);
 
     char date_line[48]{};
     FormatDateLine(snapshot, calendar, date_line, sizeof(date_line));
-    DrawUtf8Centered(canvas, cx, portrait ? 160 : 124, date_line, max_w);
+    DrawUtf8Centered(canvas, cx, 160, date_line, max_w);
 
-    DrawWeatherPill(canvas, snapshot, cx, portrait ? 202 : 156, canvas.width() - 36);
+    DrawWeatherPill(canvas, snapshot, cx, 202, canvas.width() - 36);
 
-    if (portrait && (snapshot.has_todo || snapshot.has_alert)) {
+    if (snapshot.has_todo || snapshot.has_alert) {
         canvas.Line(cx - 24, 254, cx + 24, 254);
     }
-    DrawNextReminderLine(canvas, snapshot, cx, portrait ? 270 : 210, max_w);
+    DrawNextReminderLine(canvas, snapshot, cx, 270, max_w);
     DrawCarouselDots(canvas, 0);
 }
 
@@ -503,7 +653,50 @@ void SplitBodyTwoLines(const Canvas& canvas, const char* body, int max_w,
     std::snprintf(line2, line2_cap, "%s", split);
 }
 
+void DrawStickerCardTimer(Canvas& canvas, const SleepCoverSnapshot& snapshot, const SleepCalendar& calendar) {
+    const bool portrait = canvas.portrait();
+    const int margin = 22;
+    const int content_w = canvas.width() - margin * 2;
+    DrawTopStrip(canvas, snapshot, calendar, true, false);
+
+    auto label = snapshot.pill.text;
+    label.back() = '\0';
+    note4::ui::DrawUtf8Line(canvas, margin, portrait ? 52 : 42,
+                            label[0] != '\0' ? label.data() : "Timer",
+                            content_w, false, TextStyle::Bold);
+
+    // Render giant MM:SS countdown using our 68px geometric digits.
+    const unsigned mins = static_cast<unsigned>(std::min<uint32_t>(snapshot.pill.timer_remaining_s / 60U, 99U));
+    const unsigned secs = static_cast<unsigned>(snapshot.pill.timer_remaining_s % 60U);
+    note4::time::DateTime fake_dt{};
+    fake_dt.hour = static_cast<int>(mins);
+    fake_dt.minute = static_cast<int>(secs);
+    DrawStickerClock(canvas, canvas.width() / 2, portrait ? 116 : 86, fake_dt, true);
+
+    // Crisp progress bar.
+    const int bar_y = portrait ? 214 : 178;
+    const int bar_h = 14;
+    DrawRoundedPill(canvas, margin, bar_y, content_w, bar_h, false, true);
+    if (snapshot.pill.timer_total_s > 0) {
+        const uint32_t elapsed = snapshot.pill.timer_total_s > snapshot.pill.timer_remaining_s
+            ? (snapshot.pill.timer_total_s - snapshot.pill.timer_remaining_s) : 0;
+        const int fill_w = static_cast<int>(
+            (static_cast<uint64_t>(content_w - 4) * elapsed) / snapshot.pill.timer_total_s);
+        if (fill_w > 0) {
+            canvas.FillRect(margin + 2, bar_y + 2, std::min(fill_w, content_w - 4), bar_h - 4, true);
+        }
+    }
+
+    DrawCarouselDots(canvas, 1);
+    DrawTelemetryWhisper(canvas, snapshot, canvas.width() - margin, portrait ? 364 : 266);
+}
+
 void DrawStickerCardAlert(Canvas& canvas, const SleepCoverSnapshot& snapshot, const SleepCalendar& calendar) {
+    if (!snapshot.has_alert && snapshot.has_pill && snapshot.pill.has_timer &&
+        snapshot.pill.timer_remaining_s > 0) {
+        DrawStickerCardTimer(canvas, snapshot, calendar);
+        return;
+    }
     const bool portrait = canvas.portrait();
     const int cx = canvas.width() / 2;
     const int max_w = canvas.width() - 36;
@@ -683,6 +876,9 @@ void DrawStickerCardTodo(Canvas& canvas, const SleepCoverSnapshot& snapshot, con
     }
 
     DrawCarouselDots(canvas, 2);
+    if (!portrait) {
+        DrawTelemetryWhisper(canvas, snapshot, canvas.width() - margin, 266);
+    }
 }
 
 void DrawStickerCarouselFrame(Canvas& canvas, const SleepCoverSnapshot& snapshot) {
@@ -699,7 +895,8 @@ void DrawStickerCarouselFrame(Canvas& canvas, const SleepCoverSnapshot& snapshot
 }
 
 bool ShouldUseStickerCarousel(const SleepCoverSnapshot& snapshot) {
-    return snapshot.sticker_mode || snapshot.has_todo || snapshot.has_alert || snapshot.has_weather;
+    return snapshot.sticker_mode || snapshot.has_todo || snapshot.has_alert ||
+           snapshot.has_weather || snapshot.has_pill;
 }
 
 }  // namespace

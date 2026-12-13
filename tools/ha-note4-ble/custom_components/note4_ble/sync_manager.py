@@ -18,6 +18,7 @@ import logging
 import secrets
 import time
 from typing import Any, Awaitable, Callable
+import zlib
 
 from .const import (
     CONNECT_TIMEOUT_S,
@@ -39,11 +40,15 @@ from .protocol import (
     ALERT_SEVERITY_NONE,
     ALERT_SEVERITY_STORM,
     ALERT_SYNC_KEY,
+    COMMAND_AUDIO_MUTE_MESSAGE_TYPE,
+    COMMAND_PLAY_CHIME_MESSAGE_TYPE,
     HELLO_ACK_STATUS_OK,
+    MAX_AUDIO_STREAM_BYTES,
     N4HAB_BEACON_SERVICE_UUID,
     N4HAB_BEACON_SHORT_UUID,
     NOTE_TO_PHONE_UUID,
     PHONE_TO_NOTE_UUID,
+    STATUS_PILL_SYNC_KEY,
     TODO_SYNC_KEY,
     VALID_WMO_CODES,
     WEATHER_MAX_TTL_SECONDS,
@@ -52,24 +57,35 @@ from .protocol import (
     ClockSample,
     FragmentReassembler,
     Frame,
+    HelloAckTelemetry,
     N4HabBeacon,
     ProtocolError,
+    StatusPillSnapshot,
     SyncCursor,
     SyncReply,
     TodoItem,
     TodoSnapshot,
     WeatherSnapshot,
+    build_audio_mute_frame,
+    build_audio_stream_begin_frame,
+    build_audio_stream_chunk_frame,
+    build_audio_stream_end_frame,
     build_durable_state_put_frame,
     build_hello_frame,
+    build_play_chime_frame,
     compute_hub_hmac,
     decode_alert_snapshot,
     decode_frame,
     decode_weather_snapshot,
     encode_alert_snapshot,
     encode_fragments,
+    encode_ima_adpcm_8k,
+    encode_status_pill_snapshot,
     encode_todo_snapshot,
     encode_weather_snapshot,
     ha_condition_to_wmo,
+    parse_audio_stream_ack,
+    parse_command_status_reply,
     parse_durable_ack,
     parse_hello_ack,
     parse_hub_psk,
@@ -83,6 +99,23 @@ _LOGGER = logging.getLogger(__name__)
 
 def normalize_mac(mac: str) -> str:
     return mac.strip().upper()
+
+
+async def acquire_client_mtu(client: Any) -> int:
+    """Acquire negotiated BlueZ ATT MTU cleanly without triggering bleak UserWarning."""
+    backend = getattr(client, "_backend", None)
+    if backend is not None and getattr(backend, "_mtu_size", None) is None:
+        acquire_fn = getattr(backend, "_acquire_mtu", None)
+        if callable(acquire_fn):
+            try:
+                await acquire_fn()
+            except Exception as exc:  # pragma: no cover - hardware-dependent fallback
+                _LOGGER.debug("BLE _acquire_mtu fallback to default MTU: %s", exc)
+    try:
+        mtu = int(getattr(client, "mtu_size", 23) or 23)
+    except Exception:
+        mtu = 23
+    return max(23, mtu)
 
 
 def extract_n4hab_beacon(service_info: Any) -> N4HabBeacon | None:
@@ -558,6 +591,36 @@ class DurableSyncState:
         }
         return True
 
+    def update_status_pill(
+        self,
+        pill: StatusPillSnapshot,
+        *,
+        now: int | None = None,
+        force: bool = True,
+    ) -> bool:
+        ts = int(now if now is not None else time.time())
+        existing = self.keys.get(STATUS_PILL_SYNC_KEY)
+        payload = encode_status_pill_snapshot(pill)
+        digest = hashlib.sha256(payload).hexdigest()
+        if (
+            not force
+            and existing is not None
+            and existing["content_hash"] == digest
+            and existing["payload_hex"]
+        ):
+            return False
+        next_rev = (existing["revision"] + 1) if existing else 1
+        acked = existing["acked_revision"] if existing else 0
+        self.keys[STATUS_PILL_SYNC_KEY] = {
+            "revision": next_rev,
+            "acked_revision": acked,
+            "content_hash": digest,
+            "payload_hex": payload.hex(),
+            "updated_at": pill.updated_at or ts,
+            "expires_at": pill.expires_at,
+        }
+        return True
+
     def pending_items(self) -> list[tuple[int, int, bytes]]:
         pending: list[tuple[int, int, bytes]] = []
         for key in sorted(self.keys):
@@ -637,7 +700,7 @@ async def run_gatt_sync_exchange(
     frame_timeout: float = GATT_FRAME_TIMEOUT_S,
 ) -> dict[str, Any]:
     """Run Hello -> HelloAck -> DurableStatePut* -> DurableAck* over GATT."""
-    cap = max(9, min(packet_capacity, 244))
+    cap = max(9, min(packet_capacity, 509))
     next_frame_id = 1
 
     async def send_frame(raw_frame: bytes) -> None:
@@ -709,7 +772,60 @@ async def run_gatt_sync_exchange(
         "clock_synced": True,
         "utc_offset_seconds": clock.utc_offset_seconds,
         "pushed": pushed,
+        "telemetry": hello_ack.telemetry,
+        "next_sequence": sequence,
+        "next_frame_id": next_frame_id,
     }
+
+
+async def synthesize_edge_tts_adpcm_8k(
+    message: str,
+    *,
+    voice: str = "zh-CN-XiaoxiaoNeural",
+    max_bytes: int = MAX_AUDIO_STREAM_BYTES,
+) -> bytes:
+    """Synthesize short text via edge_tts and transcode to 8 kHz IMA-ADPCM bytes."""
+    import edge_tts
+
+    text = message.strip()
+    if not text:
+        raise ValueError("TTS message must not be empty")
+    communicate = edge_tts.Communicate(text, voice=voice)
+    mp3_chunks: list[bytes] = []
+    async for chunk in communicate.stream():
+        if chunk.get("type") == "audio":
+            data = chunk.get("data")
+            if data:
+                mp3_chunks.append(data)
+    mp3_bytes = b"".join(mp3_chunks)
+    if not mp3_bytes:
+        raise RuntimeError("edge_tts returned no audio data")
+
+    proc = await asyncio.create_subprocess_exec(
+        "ffmpeg",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "mp3",
+        "-i",
+        "pipe:0",
+        "-ar",
+        "8000",
+        "-ac",
+        "1",
+        "-f",
+        "s16le",
+        "pipe:1",
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    pcm_bytes, stderr_bytes = await asyncio.wait_for(proc.communicate(mp3_bytes), timeout=20.0)
+    if proc.returncode != 0 or not pcm_bytes:
+        err = stderr_bytes.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"ffmpeg transcode failed (rc={proc.returncode}): {err}")
+    return encode_ima_adpcm_8k(pcm_bytes, max_bytes=max_bytes)
 
 
 class Note4BleSyncManager:
@@ -749,14 +865,37 @@ class Note4BleSyncManager:
         self._next_allowed_attempt_mono: float = 0.0
         self._backoff_s: float = INITIAL_BACKOFF_S
 
-        # Latest N4-HAB v1 0xFC4E beacon state
+        # Latest N4-HAB v1/v2 0xFC4E beacon state
         self.last_beacon: N4HabBeacon | None = None
+        self.beacon_version: int | None = None
         self.boot_nonce: int = 0
         self.battery_pct: int | None = None
+        self.battery_mv: int | None = None
+        self.charging: bool | None = None
+        self.charge_full: bool | None = None
+        self.external_power: bool | None = None
+        self.panel_temp_c: float | None = None
+        self.epd_refresh_cnt_lo: int | None = None
+        self.wake_cnt_lo: int | None = None
+        self.active_card: int | None = None
+        self.audio_muted: bool | None = None
+        self.timer_active: bool | None = None
         self.clock_invalid: bool | None = None
         self.low_batt_recovery: bool | None = None
         self.todo_rev_lo: int | None = None
         self.weather_rev_lo: int | None = None
+        self.alert_rev_lo: int | None = None
+        self.pill_rev_lo: int | None = None
+
+        # Piggybacked HelloAck telemetry + power/battery-life estimator
+        self.last_telemetry: HelloAckTelemetry | None = None
+        self._prev_telemetry: tuple[float, HelloAckTelemetry] | None = None
+        self.estimated_power_mw: float | None = None
+        self.estimated_days_remaining: float | None = None
+        self.epd_total_refreshes: int | None = None
+        self.last_ble_mtu: int | None = None
+        self._discharge_anchor: tuple[float, int] | None = None  # (unix_s, battery_pct)
+        self._stream_id_counter: int = 1
 
         # Diagnostic properties surfaced to sensor.note4_ble_status
         self.status: str = "initializing"
@@ -897,20 +1036,136 @@ class Note4BleSyncManager:
 
     def _update_beacon_state(self, beacon: N4HabBeacon) -> None:
         self.last_beacon = beacon
+        self.beacon_version = beacon.version
         self.boot_nonce = beacon.boot_nonce
-        self.battery_pct = beacon.battery_pct
+        if beacon.battery_pct <= 100:
+            self.battery_pct = beacon.battery_pct
         self.clock_invalid = beacon.clock_invalid
         self.low_batt_recovery = beacon.low_batt_recovery
+        self.external_power = beacon.external_power
         self.todo_rev_lo = beacon.todo_rev_lo
         self.weather_rev_lo = beacon.weather_rev_lo
+        if beacon.version >= 2:
+            if beacon.battery_mv > 0:
+                self.battery_mv = beacon.battery_mv
+            self.charging = beacon.charging
+            self.charge_full = beacon.charge_full
+            if beacon.panel_temp_c is not None:
+                self.panel_temp_c = beacon.panel_temp_c
+            self.epd_refresh_cnt_lo = beacon.epd_refresh_cnt_lo
+            self.wake_cnt_lo = beacon.wake_cnt_lo
+            self.active_card = beacon.active_card
+            self.audio_muted = beacon.audio_muted
+            self.timer_active = beacon.timer_active
+            self.alert_rev_lo = beacon.alert_rev_lo
+            self.pill_rev_lo = beacon.pill_rev_lo
+        self._update_discharge_estimate(now_s=time.time())
+
+    def _update_discharge_estimate(self, *, now_s: float) -> None:
+        """Track empirical off-USB battery discharge and combine with energy model."""
+        if self.external_power or self.charging:
+            self._discharge_anchor = None
+            return
+        if self.battery_pct is None or not (0 < self.battery_pct <= 100):
+            return
+        if self._discharge_anchor is None:
+            self._discharge_anchor = (now_s, self.battery_pct)
+            return
+        anchor_ts, anchor_pct = self._discharge_anchor
+        dt_days = (now_s - anchor_ts) / 86400.0
+        dpct = anchor_pct - self.battery_pct
+        if dt_days >= (30.0 / 1440.0) and dpct >= 2:
+            pct_per_day = dpct / dt_days
+            if pct_per_day > 0.05:
+                self.estimated_days_remaining = round(max(0.1, self.battery_pct / pct_per_day), 1)
+        elif self.estimated_power_mw is not None and self.estimated_power_mw > 0.05:
+            # Nominal 1,000 mAh LiPo (~3,700 mWh) fallback before empirical slope matures
+            usable_mwh = 3700.0 * (self.battery_pct / 100.0)
+            self.estimated_days_remaining = round(
+                max(0.1, usable_mwh / (self.estimated_power_mw * 24.0)), 1
+            )
+
+    def _ingest_hello_ack_telemetry(self, t: HelloAckTelemetry | None, *, now_s: float | None = None) -> None:
+        if t is None:
+            return
+        ts = now_s if now_s is not None else time.time()
+        self.last_telemetry = t
+        if t.battery_pct <= 100:
+            self.battery_pct = t.battery_pct
+        if t.battery_mv > 0:
+            self.battery_mv = t.battery_mv
+        if t.panel_temp_c is not None:
+            self.panel_temp_c = t.panel_temp_c
+        self.external_power = t.external_power
+        self.charging = t.charging
+        self.charge_full = t.charge_full
+        self.audio_muted = t.audio_muted
+        self.epd_total_refreshes = t.epd_total_refreshes
+        if t.ble_mtu >= 23:
+            self.last_ble_mtu = t.ble_mtu
+
+        # Estimate average power draw (mW) over delta wall time using hardware rail model:
+        #   Deep sleep: 0.09 mW | Active CPU/idle: 135 mW | BLE conn extra: 65 mW
+        #   Audio 5V PA: 450 mW | EPD: direct modeled epd_energy_mj
+        if self._prev_telemetry is not None:
+            prev_ts, prev = self._prev_telemetry
+            dt_s = ts - prev_ts
+            if dt_s >= 5.0 and t.active_ms_total >= prev.active_ms_total:
+                d_active_s = (t.active_ms_total - prev.active_ms_total) / 1000.0
+                d_ble_s = max(0.0, (t.ble_conn_ms_total - prev.ble_conn_ms_total) / 1000.0)
+                d_audio_s = max(0.0, (t.audio_pa_ms_total - prev.audio_pa_ms_total) / 1000.0)
+                d_epd_mj = max(0.0, float(t.epd_energy_mj_total - prev.epd_energy_mj_total))
+                d_sleep_s = max(0.0, dt_s - d_active_s)
+                total_mj = (
+                    d_sleep_s * 0.09
+                    + min(d_active_s, dt_s) * 135.0
+                    + min(d_ble_s, dt_s) * 65.0
+                    + min(d_audio_s, dt_s) * 450.0
+                    + d_epd_mj
+                )
+                self.estimated_power_mw = round(total_mj / dt_s, 2)
+        elif t.active_ms_total > 0:
+            # First sample since HA start: report conservative active duty baseline
+            self.estimated_power_mw = round(
+                (t.active_ms_total * 0.135 + t.epd_energy_mj_total) / max(1.0, t.active_ms_total / 1000.0),
+                2,
+            )
+        self._prev_telemetry = (ts, t)
+        self._update_discharge_estimate(now_s=ts)
+
+    def telemetry_attributes(self) -> dict[str, Any]:
+        t = self.last_telemetry
+        if t is None:
+            return {
+                "estimated_power_mw": self.estimated_power_mw,
+                "estimated_days_remaining": self.estimated_days_remaining,
+            }
+        return {
+            "telemetry_wake_count": t.wake_count,
+            "telemetry_last_wake_reason": t.last_wake_reason,
+            "telemetry_active_ms": t.active_ms_total,
+            "telemetry_ble_conn_ms": t.ble_conn_ms_total,
+            "telemetry_audio_pa_ms": t.audio_pa_ms_total,
+            "telemetry_epd_full_count": t.epd_full_count,
+            "telemetry_epd_partial_count": t.epd_partial_count,
+            "telemetry_epd_energy_mj": t.epd_energy_mj_total,
+            "telemetry_free_heap_kb": t.free_heap_kb,
+            "telemetry_quiet_hours_active": t.quiet_hours_active,
+            "estimated_power_mw": self.estimated_power_mw,
+            "estimated_days_remaining": self.estimated_days_remaining,
+        }
 
     def _reconcile_beacon_resets(self, beacon: N4HabBeacon) -> None:
         """Reset acked_revision=0 if Note4 reports rev_lo==0 (or rolled-back rev) after flash/reset."""
         any_reset = False
-        for key, beacon_rev_lo in (
+        pairs: list[tuple[int, int]] = [
             (TODO_SYNC_KEY, beacon.todo_rev_lo),
             (WEATHER_SYNC_KEY, beacon.weather_rev_lo),
-        ):
+        ]
+        if beacon.version >= 2:
+            pairs.append((ALERT_SYNC_KEY, beacon.alert_rev_lo))
+            pairs.append((STATUS_PILL_SYNC_KEY, beacon.pill_rev_lo))
+        for key, beacon_rev_lo in pairs:
             entry = self.state.keys.get(key)
             if entry is None or entry["revision"] <= 0:
                 continue
@@ -931,7 +1186,7 @@ class Note4BleSyncManager:
                 self.state.reset_acked_revision(key)
                 any_reset = True
 
-        if any_reset:
+        if any_reset and beacon.version < 2:
             alert_snap = self.state.get_alert_snapshot()
             if alert_snap is not None and alert_snap.is_active(int(time.time())):
                 self.state.reset_acked_revision(ALERT_SYNC_KEY)
@@ -942,7 +1197,9 @@ class Note4BleSyncManager:
         *,
         now: int | None = None,
     ) -> tuple[bool, str]:
-        """Smart Connect Decision (Zero-Connection Idle Optimization) for N4-HAB v1."""
+        """Smart Connect Decision (Zero-Connection Idle Optimization) for N4-HAB v1/v2."""
+        if beacon.button_sync_req:
+            return True, "beacon_button_sync"
         if beacon.clock_invalid:
             return True, "beacon_clock_invalid"
         if beacon.low_batt_recovery:
@@ -962,6 +1219,13 @@ class Note4BleSyncManager:
             and alert_entry["payload_hex"]
         ):
             return True, f"beacon_alert_pending(r{alert_entry['revision']})"
+        pill_entry = self.state.keys.get(STATUS_PILL_SYNC_KEY)
+        if (
+            pill_entry is not None
+            and pill_entry["revision"] > pill_entry["acked_revision"]
+            and pill_entry["payload_hex"]
+        ):
+            return True, f"beacon_pill_pending(r{pill_entry['revision']})"
         if self.state.clock_sync_due(self.clock_sync_interval, now=now):
             return True, "clock_due"
         if self._enrollment_proof is not None:
@@ -996,10 +1260,10 @@ class Note4BleSyncManager:
             if not should_connect:
                 self._notify_listeners()
                 return
-            urgent = beacon.clock_invalid or beacon.low_batt_recovery
+            urgent = beacon.clock_invalid or beacon.low_batt_recovery or beacon.button_sync_req
             self._active_task = self.hass.async_create_task(
                 self.async_sync(
-                    force=False,
+                    force=beacon.button_sync_req,
                     trigger_reason=f"adv:{reason}",
                     connect_override=urgent,
                 )
@@ -1142,6 +1406,206 @@ class Note4BleSyncManager:
             refresh_payloads=False,
         )
 
+    async def async_set_status_pill(
+        self,
+        *,
+        text: str = "",
+        inverted: bool = True,
+        icon_id: int = 0,
+        ttl_minutes: int = 60,
+        timer_seconds: int = 0,
+        chime_on_expire: bool = True,
+        now: int | None = None,
+    ) -> dict[str, Any]:
+        """Queue a 0x0105 dynamic status pill / kitchen timer and trigger BLE sync."""
+        ts = int(now if now is not None else time.time())
+        t_sec = max(0, int(timer_seconds))
+        has_timer = t_sec > 0
+        timer_end = (ts + t_sec) if has_timer else 0
+        ttl_s = max(0, int(ttl_minutes)) * 60
+        if has_timer:
+            expires_at = max(timer_end + 120, ts + ttl_s) if ttl_s > 0 else (timer_end + 120)
+        else:
+            expires_at = (ts + ttl_s) if (text.strip() and ttl_s > 0) else 0
+        pill = StatusPillSnapshot(
+            text=text,
+            inverted=bool(inverted),
+            has_timer=has_timer,
+            chime_on_expire=bool(chime_on_expire),
+            icon_id=max(0, min(5, int(icon_id))),
+            updated_at=ts,
+            expires_at=expires_at,
+            timer_end_unix=timer_end,
+            timer_total_seconds=t_sec,
+        )
+        self.state.update_status_pill(pill, now=ts, force=True)
+        await self._save_state()
+        self._next_allowed_attempt_mono = 0.0
+        self._backoff_s = INITIAL_BACKOFF_S
+        self._notify_listeners()
+        return await self.async_sync(
+            force=False,
+            trigger_reason="set_status_pill",
+            refresh_payloads=False,
+        )
+
+    async def async_play_chime(
+        self,
+        *,
+        chime_id: int = 1,
+        volume: int = 70,
+        ignore_quiet_hours: bool = False,
+    ) -> dict[str, Any]:
+        """Send an immediate BLE kCommand::PlayChime RPC to Note4's ES8311 speaker."""
+        async def _after_sync(
+            write_pkt: Callable[[bytes, bool], Awaitable[None]],
+            incoming: asyncio.Queue[Frame],
+            pkt_cap: int,
+            seq: int,
+            fid: int,
+        ) -> dict[str, Any]:
+            frame = build_play_chime_frame(
+                chime_id=chime_id,
+                volume=volume,
+                ignore_quiet_hours=ignore_quiet_hours,
+                request_id=10,
+                sequence=seq,
+            )
+            for pkt in encode_fragments(frame, frame_id=fid, packet_capacity=pkt_cap):
+                await write_pkt(pkt, True)
+            reply = await asyncio.wait_for(incoming.get(), timeout=GATT_FRAME_TIMEOUT_S)
+            status = parse_command_status_reply(reply, COMMAND_PLAY_CHIME_MESSAGE_TYPE, seq)
+            return {"chime_status": status}
+
+        return await self.async_sync(
+            force=False,
+            trigger_reason="play_chime",
+            connect_override=True,
+            refresh_payloads=False,
+            post_sync_action=_after_sync,
+        )
+
+    async def async_set_audio_mute(self, *, muted: bool) -> dict[str, Any]:
+        """Mute or unmute Note4's built-in ambient speaker over BLE."""
+        async def _after_sync(
+            write_pkt: Callable[[bytes, bool], Awaitable[None]],
+            incoming: asyncio.Queue[Frame],
+            pkt_cap: int,
+            seq: int,
+            fid: int,
+        ) -> dict[str, Any]:
+            frame = build_audio_mute_frame(muted=muted, request_id=12, sequence=seq)
+            for pkt in encode_fragments(frame, frame_id=fid, packet_capacity=pkt_cap):
+                await write_pkt(pkt, True)
+            reply = await asyncio.wait_for(incoming.get(), timeout=GATT_FRAME_TIMEOUT_S)
+            status = parse_command_status_reply(reply, COMMAND_AUDIO_MUTE_MESSAGE_TYPE, seq)
+            if status == 0:
+                self.audio_muted = muted
+            return {"mute_status": status, "muted": muted}
+
+        return await self.async_sync(
+            force=False,
+            trigger_reason="set_audio_mute",
+            connect_override=True,
+            refresh_payloads=False,
+            post_sync_action=_after_sync,
+        )
+
+    async def async_speak(
+        self,
+        *,
+        message: str,
+        voice: str = "zh-CN-XiaoxiaoNeural",
+        volume: int = 75,
+        ignore_quiet_hours: bool = False,
+    ) -> dict[str, Any]:
+        """Synthesize voice via edge_tts and stream 8 kHz IMA-ADPCM over BLE."""
+        adpcm = await synthesize_edge_tts_adpcm_8k(message, voice=voice)
+        crc = zlib.crc32(adpcm) & 0xFFFFFFFF
+        stream_id = self._stream_id_counter
+        self._stream_id_counter = (self._stream_id_counter % 65535) + 1
+
+        async def _after_sync(
+            write_pkt: Callable[[bytes, bool], Awaitable[None]],
+            incoming: asyncio.Queue[Frame],
+            pkt_cap: int,
+            seq: int,
+            fid: int,
+        ) -> dict[str, Any]:
+            begin_frame = build_audio_stream_begin_frame(
+                stream_id=stream_id,
+                total_bytes=len(adpcm),
+                crc32=crc,
+                volume=volume,
+                ignore_quiet_hours=ignore_quiet_hours,
+                request_id=20,
+                sequence=seq,
+            )
+            seq += 1
+            for pkt in encode_fragments(begin_frame, frame_id=fid, packet_capacity=pkt_cap):
+                await write_pkt(pkt, True)
+            fid = (fid % 0xFFFF) + 1
+            begin_ack = parse_audio_stream_ack(
+                await asyncio.wait_for(incoming.get(), timeout=GATT_FRAME_TIMEOUT_S),
+                stream_id,
+            )
+            if begin_ack.status != 0:
+                return {"speak_status": begin_ack.status, "bytes": len(adpcm)}
+
+            # Fit each chunk cleanly inside ONE single BLE packet (zero fragmentation)
+            # and pace flow-control ACKs every 6 chunks.
+            chunk_payload_max = max(64, pkt_cap - 8 - 24 - 6)
+            offset = 0
+            chunk_idx = 0
+            while offset < len(adpcm):
+                chunk = adpcm[offset : offset + chunk_payload_max]
+                chunk_idx += 1
+                want_ack = (chunk_idx % 6 == 0) or (offset + len(chunk) >= len(adpcm))
+                chunk_frame = build_audio_stream_chunk_frame(
+                    stream_id=stream_id,
+                    offset=offset,
+                    chunk=chunk,
+                    request_ack=want_ack,
+                    request_id=20,
+                    sequence=seq,
+                )
+                seq += 1
+                for pkt in encode_fragments(chunk_frame, frame_id=fid, packet_capacity=pkt_cap):
+                    # Use WRITE_NO_RSP for fast streaming when available!
+                    await write_pkt(pkt, want_ack)
+                fid = (fid % 0xFFFF) + 1
+                offset += len(chunk)
+                if want_ack:
+                    ack = parse_audio_stream_ack(
+                        await asyncio.wait_for(incoming.get(), timeout=GATT_FRAME_TIMEOUT_S),
+                        stream_id,
+                    )
+                    if ack.status != 0:
+                        return {"speak_status": ack.status, "sent_bytes": ack.received_bytes}
+
+            end_frame = build_audio_stream_end_frame(
+                stream_id=stream_id, crc32=crc, request_id=20, sequence=seq
+            )
+            for pkt in encode_fragments(end_frame, frame_id=fid, packet_capacity=pkt_cap):
+                await write_pkt(pkt, True)
+            end_ack = parse_audio_stream_ack(
+                await asyncio.wait_for(incoming.get(), timeout=GATT_FRAME_TIMEOUT_S),
+                stream_id,
+            )
+            return {
+                "speak_status": end_ack.status,
+                "bytes": len(adpcm),
+                "received_bytes": end_ack.received_bytes,
+            }
+
+        return await self.async_sync(
+            force=False,
+            trigger_reason="speak",
+            connect_override=True,
+            refresh_payloads=False,
+            post_sync_action=_after_sync,
+        )
+
     async def async_sync(
         self,
         *,
@@ -1149,6 +1613,11 @@ class Note4BleSyncManager:
         trigger_reason: str = "manual",
         connect_override: bool = False,
         refresh_payloads: bool = True,
+        post_sync_action: Callable[
+            [Callable[[bytes, bool], Awaitable[None]], asyncio.Queue[Frame], int, int, int],
+            Awaitable[dict[str, Any]],
+        ]
+        | None = None,
     ) -> dict[str, Any]:
         """Connect to Note4 via HA's Bluetooth connection manager and push updates."""
         from bleak import BleakClient
@@ -1223,13 +1692,26 @@ class Note4BleSyncManager:
                     except ProtocolError as exc:
                         _LOGGER.warning("Dropping malformed Note4 BLE packet: %s", exc)
 
-                mtu = getattr(client, "mtu_size", 23) or 23
-                packet_capacity = max(20, int(mtu) - 3)
+                mtu = await acquire_client_mtu(client)
+                self.last_ble_mtu = mtu
+                packet_capacity = max(20, mtu - 3)
+                can_write_no_rsp = False
+                try:
+                    chr_obj = client.services.get_characteristic(PHONE_TO_NOTE_UUID)
+                    can_write_no_rsp = bool(
+                        chr_obj and "write-without-response" in getattr(chr_obj, "properties", ())
+                    )
+                except Exception:
+                    can_write_no_rsp = False
 
                 await client.start_notify(NOTE_TO_PHONE_UUID, _on_notify)
                 try:
                     async def _write(pkt: bytes) -> None:
                         await client.write_gatt_char(PHONE_TO_NOTE_UUID, pkt, response=True)
+
+                    async def _write_opt(pkt: bytes, require_response: bool) -> None:
+                        use_rsp = require_response or (not can_write_no_rsp)
+                        await client.write_gatt_char(PHONE_TO_NOTE_UUID, pkt, response=use_rsp)
 
                     clock = build_local_clock_sample(dt_util.now())
                     hub_hmac: bytes | None = None
@@ -1251,6 +1733,16 @@ class Note4BleSyncManager:
                         enrollment_proof=self._enrollment_proof,
                         hub_hmac=hub_hmac,
                     )
+                    self._ingest_hello_ack_telemetry(result.get("telemetry"))
+                    if post_sync_action is not None:
+                        extra = await post_sync_action(
+                            _write_opt,
+                            incoming,
+                            packet_capacity,
+                            int(result.get("next_sequence", 2)),
+                            int(result.get("next_frame_id", 2)),
+                        )
+                        result.update(extra)
                 finally:
                     try:
                         await client.stop_notify(NOTE_TO_PHONE_UUID)

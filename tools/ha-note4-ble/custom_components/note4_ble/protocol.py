@@ -55,11 +55,13 @@ HELLO_ACK_STATUS_TYPE = 3
 HELLO_SYNC_CURSORS_TYPE = 4
 HELLO_CLOCK_SAMPLE_TYPE = 5
 HELLO_HUB_HMAC_TYPE = 6
+HELLO_ACK_TELEMETRY_TYPE = 7
 
 CLOCK_SAMPLE_VALUE_SIZE = 12
 HELLO_ACK_STATUS_VALUE_SIZE = 4
+HELLO_ACK_TELEMETRY_VALUE_SIZE = 36
 
-# N4-HAB v1 (Note4 Home-Hub Auto-Discovery & Zero-Touch HMAC BLE Sync)
+# N4-HAB v1/v2 (Note4 Home-Hub Auto-Discovery & Zero-Touch HMAC BLE Sync)
 HUB_PSK_SIZE = 32
 HUB_HMAC_TAG_SIZE = 32
 HELLO_HUB_HMAC_VALUE_SIZE = 36  # boot_nonce (uint32 LE) + 32-byte HMAC-SHA256 tag
@@ -68,13 +70,47 @@ N4HAB_HMAC_DOMAIN = b"N4HAB1"
 N4HAB_BEACON_SERVICE_UUID = "0000fc4e-0000-1000-8000-00805f9b34fb"
 N4HAB_BEACON_SHORT_UUID = "fc4e"
 N4HAB_BEACON_VERSION = 1
+N4HAB_BEACON_VERSION_V2 = 2
 N4HAB_BEACON_SIZE = 10
+N4HAB_BEACON_V2_SIZE = 18
 
 BEACON_FLAG_UNPAIRED = 1 << 0
 BEACON_FLAG_CLOCK_INVALID = 1 << 1
 BEACON_FLAG_EXTERNAL_POWER = 1 << 2
 BEACON_FLAG_LOW_BATT_RECOVERY = 1 << 3
 BEACON_FLAG_HUB_PSK_PROVISIONED = 1 << 4
+BEACON_FLAG_CHARGING = 1 << 5
+BEACON_FLAG_CHARGE_FULL = 1 << 6
+BEACON_FLAG_BUTTON_SYNC = 1 << 7
+
+BEACON_PANEL_TEMP_UNKNOWN = -32768
+BEACON_CARD_MASK = 0x07
+BEACON_STATE_FLAG_AUDIO_MUTED = 1 << 3
+BEACON_STATE_FLAG_TIMER_ACTIVE = 1 << 4
+
+TELEMETRY_TLV_VERSION = 1
+TELEMETRY_FLAG_EXTERNAL = 1 << 0
+TELEMETRY_FLAG_CHARGING = 1 << 1
+TELEMETRY_FLAG_CHARGE_FULL = 1 << 2
+TELEMETRY_FLAG_CHARGE_FAULT = 1 << 3
+TELEMETRY_FLAG_AUDIO_MUTED = 1 << 4
+TELEMETRY_FLAG_QUIET_HOURS = 1 << 5
+
+# Ambient audio command & BLE stream message types
+COMMAND_PLAY_CHIME_MESSAGE_TYPE = 10
+COMMAND_AUDIO_MUTE_MESSAGE_TYPE = 12
+STREAM_AUDIO_BEGIN_MESSAGE_TYPE = 1
+STREAM_AUDIO_CHUNK_MESSAGE_TYPE = 2
+STREAM_AUDIO_END_MESSAGE_TYPE = 3
+STREAM_AUDIO_ACK_MESSAGE_TYPE = 4
+AUDIO_STREAM_CODEC_IMA_ADPCM_8K = 1
+MAX_AUDIO_STREAM_BYTES = 32768
+
+CHIME_GENTLE_BELL = 1
+CHIME_RAIN_DROP = 2
+CHIME_TIMER_DONE = 3
+CHIME_URGENT_ALERT = 4
+CHIME_SOFT_CLICK = 5
 
 HELLO_ACK_STATUS_OK = 0
 HELLO_ACK_STATUS_REJECTED = 1
@@ -95,6 +131,20 @@ SYNC_TLV_RESULT = 4
 WEATHER_SYNC_KEY = 0x0102
 TODO_SYNC_KEY = 0x0103
 ALERT_SYNC_KEY = 0x0104
+STATUS_PILL_SYNC_KEY = 0x0105
+
+# Status pill & kitchen timer bounds (0x0105, matching note4_status_pill_sync.h)
+STATUS_PILL_VERSION = 1
+STATUS_PILL_FLAG_INVERTED = 1 << 0
+STATUS_PILL_FLAG_HAS_TIMER = 1 << 1
+STATUS_PILL_FLAG_CHIME_ON_EXPIRE = 1 << 2
+STATUS_PILL_ALLOWED_FLAGS = (
+    STATUS_PILL_FLAG_INVERTED | STATUS_PILL_FLAG_HAS_TIMER | STATUS_PILL_FLAG_CHIME_ON_EXPIRE
+)
+STATUS_PILL_MAX_ICON_ID = 5
+STATUS_PILL_HEADER_BYTES = 20
+STATUS_PILL_MAX_TEXT_BYTES = 36
+STATUS_PILL_MAX_PAYLOAD_BYTES = STATUS_PILL_HEADER_BYTES + STATUS_PILL_MAX_TEXT_BYTES
 
 # Weather snapshot bounds (matching note4_weather_sync.h)
 WEATHER_VERSION = 1
@@ -515,22 +565,30 @@ def encode_companion_identity(companion_id: bytes) -> bytes:
 
 
 # ---------------------------------------------------------------------------
-# N4-HAB v1 Beacon (0xFC4E) & Zero-Touch Hub HMAC-SHA256
+# N4-HAB v1/v2 Beacon (0xFC4E) & Zero-Touch Hub HMAC-SHA256
 # ---------------------------------------------------------------------------
-_N4HAB_BEACON_STRUCT = struct.Struct("<BBBBBBI")  # 10 bytes exact
+_N4HAB_BEACON_STRUCT = struct.Struct("<BBBBBBI")  # 10 bytes exact (v1)
+_N4HAB_BEACON_V2_STRUCT = struct.Struct("<BBBBBBIHhBBBB")  # 18 bytes exact (v2)
+_HELLO_ACK_TELEMETRY_STRUCT = struct.Struct("<BBHhBBIIIIHHIHH")  # 36 bytes exact
 
 
 @dataclass(frozen=True)
 class N4HabBeacon:
-    """Decoded 10-byte N4-HAB v1 0xFC4E service-data advertisement beacon."""
+    """Decoded 10-byte v1 or 18-byte v2 N4-HAB 0xFC4E service-data beacon."""
 
     version: int
     flags: int
     battery_pct: int
     todo_rev_lo: int
     weather_rev_lo: int
-    reserved: int
+    reserved: int  # v2: alert_rev_lo
     boot_nonce: int
+    battery_mv: int = 0
+    panel_temp_deci_c: int = BEACON_PANEL_TEMP_UNKNOWN
+    epd_refresh_cnt_lo: int = 0
+    wake_cnt_lo: int = 0
+    ui_state_flags: int = 0
+    pill_rev_lo: int = 0
 
     @property
     def unpaired(self) -> bool:
@@ -552,33 +610,184 @@ class N4HabBeacon:
     def hub_psk_provisioned(self) -> bool:
         return bool(self.flags & BEACON_FLAG_HUB_PSK_PROVISIONED)
 
+    @property
+    def charging(self) -> bool:
+        return bool(self.flags & BEACON_FLAG_CHARGING)
+
+    @property
+    def charge_full(self) -> bool:
+        return bool(self.flags & BEACON_FLAG_CHARGE_FULL)
+
+    @property
+    def button_sync_req(self) -> bool:
+        return bool(self.flags & BEACON_FLAG_BUTTON_SYNC)
+
+    @property
+    def alert_rev_lo(self) -> int:
+        return self.reserved
+
+    @property
+    def panel_temp_c(self) -> float | None:
+        if self.panel_temp_deci_c == BEACON_PANEL_TEMP_UNKNOWN:
+            return None
+        if -400 <= self.panel_temp_deci_c <= 850:
+            return round(self.panel_temp_deci_c / 10.0, 1)
+        return None
+
+    @property
+    def active_card(self) -> int:
+        return self.ui_state_flags & BEACON_CARD_MASK
+
+    @property
+    def audio_muted(self) -> bool:
+        return bool(self.ui_state_flags & BEACON_STATE_FLAG_AUDIO_MUTED)
+
+    @property
+    def timer_active(self) -> bool:
+        return bool(self.ui_state_flags & BEACON_STATE_FLAG_TIMER_ACTIVE)
+
 
 def parse_n4hab_beacon(raw: bytes) -> N4HabBeacon | None:
-    """Decode a 10-byte N4-HAB v1 0xFC4E service-data payload, or None if invalid."""
+    """Decode a 10-byte v1 or 18-byte v2 N4-HAB 0xFC4E beacon, or None if invalid."""
     if not isinstance(raw, (bytes, bytearray, memoryview)):
         return None
-    if len(raw) != N4HAB_BEACON_SIZE:
+    if len(raw) == N4HAB_BEACON_SIZE:
+        (
+            version,
+            flags,
+            battery_pct,
+            todo_rev_lo,
+            weather_rev_lo,
+            reserved,
+            boot_nonce,
+        ) = _N4HAB_BEACON_STRUCT.unpack_from(raw, 0)
+        if version != N4HAB_BEACON_VERSION:
+            return None
+        return N4HabBeacon(
+            version=version,
+            flags=flags,
+            battery_pct=battery_pct,
+            todo_rev_lo=todo_rev_lo,
+            weather_rev_lo=weather_rev_lo,
+            reserved=reserved,
+            boot_nonce=boot_nonce,
+        )
+    if len(raw) == N4HAB_BEACON_V2_SIZE:
+        (
+            version,
+            flags,
+            battery_pct,
+            todo_rev_lo,
+            weather_rev_lo,
+            alert_rev_lo,
+            boot_nonce,
+            battery_mv,
+            panel_temp_deci_c,
+            epd_refresh_cnt_lo,
+            wake_cnt_lo,
+            ui_state_flags,
+            pill_rev_lo,
+        ) = _N4HAB_BEACON_V2_STRUCT.unpack_from(raw, 0)
+        if version != N4HAB_BEACON_VERSION_V2:
+            return None
+        return N4HabBeacon(
+            version=version,
+            flags=flags,
+            battery_pct=battery_pct,
+            todo_rev_lo=todo_rev_lo,
+            weather_rev_lo=weather_rev_lo,
+            reserved=alert_rev_lo,
+            boot_nonce=boot_nonce,
+            battery_mv=battery_mv,
+            panel_temp_deci_c=panel_temp_deci_c,
+            epd_refresh_cnt_lo=epd_refresh_cnt_lo,
+            wake_cnt_lo=wake_cnt_lo,
+            ui_state_flags=ui_state_flags,
+            pill_rev_lo=pill_rev_lo,
+        )
+    return None
+
+
+@dataclass(frozen=True)
+class HelloAckTelemetry:
+    """Decoded 36-byte piggybacked HelloAck Telemetry TLV (type = 7)."""
+
+    version: int = TELEMETRY_TLV_VERSION
+    last_wake_reason: int = 0
+    battery_mv: int = 0
+    panel_temp_deci_c: int = BEACON_PANEL_TEMP_UNKNOWN
+    battery_pct: int = 255
+    power_flags: int = 0
+    wake_count: int = 0
+    active_ms_total: int = 0
+    ble_conn_ms_total: int = 0
+    epd_energy_mj_total: int = 0
+    epd_full_count: int = 0
+    epd_partial_count: int = 0
+    audio_pa_ms_total: int = 0
+    free_heap_kb: int = 0
+    ble_mtu: int = 23
+
+    @property
+    def panel_temp_c(self) -> float | None:
+        if self.panel_temp_deci_c == BEACON_PANEL_TEMP_UNKNOWN:
+            return None
+        if -400 <= self.panel_temp_deci_c <= 850:
+            return round(self.panel_temp_deci_c / 10.0, 1)
         return None
-    (
-        version,
-        flags,
-        battery_pct,
-        todo_rev_lo,
-        weather_rev_lo,
-        reserved,
-        boot_nonce,
-    ) = _N4HAB_BEACON_STRUCT.unpack_from(raw, 0)
-    if version != N4HAB_BEACON_VERSION:
-        return None
-    return N4HabBeacon(
-        version=version,
-        flags=flags,
-        battery_pct=battery_pct,
-        todo_rev_lo=todo_rev_lo,
-        weather_rev_lo=weather_rev_lo,
-        reserved=reserved,
-        boot_nonce=boot_nonce,
+
+    @property
+    def external_power(self) -> bool:
+        return bool(self.power_flags & TELEMETRY_FLAG_EXTERNAL)
+
+    @property
+    def charging(self) -> bool:
+        return bool(self.power_flags & TELEMETRY_FLAG_CHARGING)
+
+    @property
+    def charge_full(self) -> bool:
+        return bool(self.power_flags & TELEMETRY_FLAG_CHARGE_FULL)
+
+    @property
+    def audio_muted(self) -> bool:
+        return bool(self.power_flags & TELEMETRY_FLAG_AUDIO_MUTED)
+
+    @property
+    def quiet_hours_active(self) -> bool:
+        return bool(self.power_flags & TELEMETRY_FLAG_QUIET_HOURS)
+
+    @property
+    def epd_total_refreshes(self) -> int:
+        return self.epd_full_count + self.epd_partial_count
+
+
+def encode_hello_ack_telemetry(t: HelloAckTelemetry) -> bytes:
+    return _HELLO_ACK_TELEMETRY_STRUCT.pack(
+        t.version,
+        t.last_wake_reason,
+        t.battery_mv,
+        t.panel_temp_deci_c,
+        t.battery_pct if t.battery_pct <= 100 else 255,
+        t.power_flags,
+        t.wake_count,
+        t.active_ms_total,
+        t.ble_conn_ms_total,
+        t.epd_energy_mj_total,
+        t.epd_full_count,
+        t.epd_partial_count,
+        t.audio_pa_ms_total,
+        t.free_heap_kb,
+        t.ble_mtu,
     )
+
+
+def decode_hello_ack_telemetry(data: bytes) -> HelloAckTelemetry:
+    if len(data) != HELLO_ACK_TELEMETRY_VALUE_SIZE:
+        raise ProtocolError(f"invalid HelloAckTelemetry length: {len(data)}")
+    vals = _HELLO_ACK_TELEMETRY_STRUCT.unpack_from(data, 0)
+    if vals[0] != TELEMETRY_TLV_VERSION:
+        raise ProtocolError(f"unsupported HelloAckTelemetry version: {vals[0]}")
+    return HelloAckTelemetry(*vals)
 
 
 def parse_hub_psk(raw: str | bytes | bytearray | None) -> bytes | None:
@@ -728,6 +937,7 @@ class HelloAck:
     peer_authorized: bool
     error_reason: int
     cursors: list[SyncCursor] = field(default_factory=list)
+    telemetry: HelloAckTelemetry | None = None
 
 
 def build_hello_frame(
@@ -810,11 +1020,17 @@ def parse_hello_ack(frame: Frame, expected_request_id: int) -> HelloAck:
 
     status_bytes: bytes | None = None
     cursors: list[SyncCursor] = []
+    telemetry: HelloAckTelemetry | None = None
     for tlv in decode_tlvs(frame.payload):
         if tlv.field_type == HELLO_ACK_STATUS_TYPE:
             status_bytes = tlv.value
         elif tlv.field_type == HELLO_SYNC_CURSORS_TYPE:
             cursors = decode_sync_cursors(tlv.value)
+        elif tlv.field_type == HELLO_ACK_TELEMETRY_TYPE:
+            try:
+                telemetry = decode_hello_ack_telemetry(tlv.value)
+            except ProtocolError:
+                telemetry = None
         elif tlv.required:
             raise ProtocolError(f"unknown required HelloAck TLV: {tlv.field_type}")
 
@@ -833,6 +1049,7 @@ def parse_hello_ack(frame: Frame, expected_request_id: int) -> HelloAck:
         peer_authorized=bool(flags & HELLO_ACK_PEER_AUTHORIZED_FLAG),
         error_reason=error_reason,
         cursors=cursors,
+        telemetry=telemetry,
     )
 
 
@@ -1328,3 +1545,351 @@ def decode_alert_snapshot(data: bytes) -> AlertSnapshot:
         title=title,
         body=body,
     )
+
+
+# ---------------------------------------------------------------------------
+# StatusPillSnapshot (durable key 0x0105, matching note4_status_pill_sync.h)
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class StatusPillSnapshot:
+    text: str = ""
+    inverted: bool = True
+    has_timer: bool = False
+    chime_on_expire: bool = True
+    icon_id: int = 0
+    updated_at: int = 0
+    expires_at: int = 0
+    timer_end_unix: int = 0
+    timer_total_seconds: int = 0
+
+
+_STATUS_PILL_HEADER_STRUCT = struct.Struct("<BBBBIIII")  # 20 bytes
+
+
+def encode_status_pill_snapshot(snapshot: StatusPillSnapshot) -> bytes:
+    """Encode StatusPillSnapshot (0x0105) matching note4_status_pill_sync.h byte-for-byte."""
+    if not (0 <= snapshot.icon_id <= STATUS_PILL_MAX_ICON_ID):
+        raise ProtocolError(f"invalid status pill icon_id: {snapshot.icon_id}")
+    if snapshot.expires_at != 0 and snapshot.updated_at != 0 and snapshot.expires_at <= snapshot.updated_at:
+        raise ProtocolError("status pill expires_at must exceed updated_at")
+    if snapshot.has_timer and snapshot.timer_end_unix == 0:
+        raise ProtocolError("timer_end_unix must be non-zero when has_timer=True")
+    text_bytes = sanitize_utf8_text(snapshot.text, STATUS_PILL_MAX_TEXT_BYTES)
+    flags = 0
+    if snapshot.inverted:
+        flags |= STATUS_PILL_FLAG_INVERTED
+    if snapshot.has_timer:
+        flags |= STATUS_PILL_FLAG_HAS_TIMER
+    if snapshot.chime_on_expire:
+        flags |= STATUS_PILL_FLAG_CHIME_ON_EXPIRE
+    header = _STATUS_PILL_HEADER_STRUCT.pack(
+        STATUS_PILL_VERSION,
+        flags,
+        snapshot.icon_id,
+        len(text_bytes),
+        snapshot.updated_at,
+        snapshot.expires_at,
+        snapshot.timer_end_unix,
+        snapshot.timer_total_seconds,
+    )
+    return header + text_bytes
+
+
+def decode_status_pill_snapshot(data: bytes) -> StatusPillSnapshot:
+    """Decode StatusPillSnapshot (0x0105) matching note4_status_pill_sync.h byte-for-byte."""
+    if len(data) < STATUS_PILL_HEADER_BYTES or len(data) > STATUS_PILL_MAX_PAYLOAD_BYTES:
+        raise ProtocolError(f"invalid StatusPillSnapshot length: {len(data)}")
+    (
+        version,
+        flags,
+        icon_id,
+        text_len,
+        updated_at,
+        expires_at,
+        timer_end_unix,
+        timer_total_seconds,
+    ) = _STATUS_PILL_HEADER_STRUCT.unpack_from(data, 0)
+    if version != STATUS_PILL_VERSION:
+        raise ProtocolError(f"unsupported StatusPillSnapshot version: {version}")
+    if flags & ~STATUS_PILL_ALLOWED_FLAGS:
+        raise ProtocolError(f"unknown StatusPillSnapshot flags: 0x{flags:02x}")
+    if icon_id > STATUS_PILL_MAX_ICON_ID:
+        raise ProtocolError(f"invalid StatusPillSnapshot icon_id: {icon_id}")
+    if text_len > STATUS_PILL_MAX_TEXT_BYTES or len(data) != STATUS_PILL_HEADER_BYTES + text_len:
+        raise ProtocolError("StatusPillSnapshot text_len mismatch")
+    if expires_at != 0 and updated_at != 0 and expires_at <= updated_at:
+        raise ProtocolError("invalid StatusPillSnapshot timestamps")
+    has_timer = bool(flags & STATUS_PILL_FLAG_HAS_TIMER)
+    if has_timer and timer_end_unix == 0:
+        raise ProtocolError("StatusPillSnapshot missing timer_end_unix")
+    text = _validate_utf8_no_controls(data[STATUS_PILL_HEADER_BYTES:])
+    return StatusPillSnapshot(
+        text=text,
+        inverted=bool(flags & STATUS_PILL_FLAG_INVERTED),
+        has_timer=has_timer,
+        chime_on_expire=bool(flags & STATUS_PILL_FLAG_CHIME_ON_EXPIRE),
+        icon_id=icon_id,
+        updated_at=updated_at,
+        expires_at=expires_at,
+        timer_end_unix=timer_end_unix,
+        timer_total_seconds=timer_total_seconds,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Ambient Audio Commands (MessageClass.COMMAND) & BLE ADPCM Stream (STREAM)
+# ---------------------------------------------------------------------------
+def build_play_chime_frame(
+    *,
+    chime_id: int,
+    volume: int = 70,
+    ignore_quiet_hours: bool = False,
+    request_id: int = 1,
+    sequence: int = 2,
+) -> bytes:
+    payload = struct.pack(
+        "<BBBB",
+        1,
+        max(1, min(5, int(chime_id))),
+        max(0, min(100, int(volume))),
+        1 if ignore_quiet_hours else 0,
+    )
+    header = FrameHeader(
+        message_class=MessageClass.COMMAND,
+        flags=int(FrameFlag.ACK_REQUESTED),
+        message_type=COMMAND_PLAY_CHIME_MESSAGE_TYPE,
+        request_id=request_id,
+        sequence=sequence,
+    )
+    return encode_frame(header, payload)
+
+
+def build_audio_mute_frame(
+    *,
+    muted: bool,
+    request_id: int = 1,
+    sequence: int = 2,
+) -> bytes:
+    payload = struct.pack("<BB", 1, 1 if muted else 0)
+    header = FrameHeader(
+        message_class=MessageClass.COMMAND,
+        flags=int(FrameFlag.ACK_REQUESTED),
+        message_type=COMMAND_AUDIO_MUTE_MESSAGE_TYPE,
+        request_id=request_id,
+        sequence=sequence,
+    )
+    return encode_frame(header, payload)
+
+
+def parse_command_status_reply(
+    frame: Frame, expected_message_type: int, expected_sequence: int
+) -> int:
+    h = frame.header
+    if (
+        h.message_class != MessageClass.COMMAND
+        or h.message_type != expected_message_type
+        or h.flags != int(FrameFlag.RESPONSE)
+        or h.sequence != expected_sequence
+        or len(frame.payload) < 1
+    ):
+        raise ProtocolError("unexpected command reply frame")
+    return frame.payload[0]
+
+
+def build_audio_stream_begin_frame(
+    *,
+    stream_id: int,
+    total_bytes: int,
+    crc32: int,
+    volume: int = 75,
+    ignore_quiet_hours: bool = False,
+    request_id: int = 1,
+    sequence: int = 2,
+) -> bytes:
+    payload = struct.pack(
+        "<BBBBHII",
+        1,
+        AUDIO_STREAM_CODEC_IMA_ADPCM_8K,
+        max(0, min(100, int(volume))),
+        1 if ignore_quiet_hours else 0,
+        stream_id & 0xFFFF,
+        total_bytes,
+        crc32 & 0xFFFFFFFF,
+    )
+    header = FrameHeader(
+        message_class=MessageClass.STREAM,
+        flags=int(FrameFlag.ACK_REQUESTED),
+        message_type=STREAM_AUDIO_BEGIN_MESSAGE_TYPE,
+        request_id=request_id,
+        sequence=sequence,
+    )
+    return encode_frame(header, payload)
+
+
+def build_audio_stream_chunk_frame(
+    *,
+    stream_id: int,
+    offset: int,
+    chunk: bytes,
+    request_ack: bool = False,
+    request_id: int = 1,
+    sequence: int = 3,
+) -> bytes:
+    payload = struct.pack("<HI", stream_id & 0xFFFF, offset) + chunk
+    header = FrameHeader(
+        message_class=MessageClass.STREAM,
+        flags=int(FrameFlag.ACK_REQUESTED) if request_ack else int(FrameFlag.NONE),
+        message_type=STREAM_AUDIO_CHUNK_MESSAGE_TYPE,
+        request_id=request_id,
+        sequence=sequence,
+    )
+    return encode_frame(header, payload)
+
+
+def build_audio_stream_end_frame(
+    *,
+    stream_id: int,
+    crc32: int,
+    request_id: int = 1,
+    sequence: int = 4,
+) -> bytes:
+    payload = struct.pack("<HI", stream_id & 0xFFFF, crc32 & 0xFFFFFFFF)
+    header = FrameHeader(
+        message_class=MessageClass.STREAM,
+        flags=int(FrameFlag.ACK_REQUESTED),
+        message_type=STREAM_AUDIO_END_MESSAGE_TYPE,
+        request_id=request_id,
+        sequence=sequence,
+    )
+    return encode_frame(header, payload)
+
+
+@dataclass(frozen=True)
+class AudioStreamAck:
+    stream_id: int
+    status: int
+    received_bytes: int
+
+
+def parse_audio_stream_ack(frame: Frame, expected_stream_id: int) -> AudioStreamAck:
+    h = frame.header
+    if (
+        h.message_class != MessageClass.STREAM
+        or h.message_type != STREAM_AUDIO_ACK_MESSAGE_TYPE
+        or h.flags != int(FrameFlag.RESPONSE)
+        or len(frame.payload) != 7
+    ):
+        raise ProtocolError("unexpected audio stream ack frame")
+    stream_id, status, received = struct.unpack("<HBI", frame.payload)
+    if stream_id != (expected_stream_id & 0xFFFF):
+        raise ProtocolError(f"audio stream ack id mismatch: {stream_id} != {expected_stream_id}")
+    return AudioStreamAck(stream_id=stream_id, status=status, received_bytes=received)
+
+
+# ---------------------------------------------------------------------------
+# Intel/DVI 4-bit IMA-ADPCM 8 kHz Encoder/Decoder (matching note4_ima_adpcm.h)
+# ---------------------------------------------------------------------------
+_IMA_INDEX_TABLE = (
+    -1, -1, -1, -1, 2, 4, 6, 8,
+    -1, -1, -1, -1, 2, 4, 6, 8,
+)
+_IMA_STEP_TABLE = (
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17,
+    19, 21, 23, 25, 28, 31, 34, 37, 41, 45,
+    50, 55, 60, 66, 73, 80, 88, 97, 107, 118,
+    130, 143, 157, 173, 190, 209, 230, 253, 279, 307,
+    337, 371, 408, 449, 494, 544, 598, 658, 724, 796,
+    876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066,
+    2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358,
+    5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899,
+    15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767,
+)
+
+
+def encode_ima_adpcm_8k(pcm_s16le: bytes, *, max_bytes: int = MAX_AUDIO_STREAM_BYTES) -> bytes:
+    """Encode signed 16-bit LE mono 8 kHz PCM into Note4 IMA-ADPCM bytes."""
+    n_samples = len(pcm_s16le) // 2
+    if n_samples < 2:
+        raise ProtocolError("PCM input too short for IMA-ADPCM")
+    max_nibbles = max(0, (max_bytes - 4) * 2)
+    usable = min(n_samples - 1, max_nibbles)
+    if usable % 2 == 1:
+        usable -= 1
+    if usable <= 0:
+        raise ProtocolError("max_bytes too small for IMA-ADPCM")
+
+    samples = struct.unpack(f"<{usable + 1}h", pcm_s16le[: (usable + 1) * 2])
+    predictor = samples[0]
+    step_index = 0
+    out = bytearray(struct.pack("<hBB", predictor, step_index, 0))
+
+    for i in range(1, len(samples), 2):
+        packed = 0
+        for shift, sample in ((0, samples[i]), (4, samples[i + 1])):
+            step = _IMA_STEP_TABLE[step_index]
+            diff = sample - predictor
+            nibble = 0
+            if diff < 0:
+                nibble = 8
+                diff = -diff
+            delta = step >> 3
+            if diff >= step:
+                nibble |= 4
+                diff -= step
+                delta += step
+            step_half = step >> 1
+            if diff >= step_half:
+                nibble |= 2
+                diff -= step_half
+                delta += step_half
+            step_qtr = step >> 2
+            if diff >= step_qtr:
+                nibble |= 1
+                delta += step_qtr
+            if nibble & 8:
+                predictor -= delta
+            else:
+                predictor += delta
+            if predictor > 32767:
+                predictor = 32767
+            elif predictor < -32768:
+                predictor = -32768
+            step_index += _IMA_INDEX_TABLE[nibble]
+            if step_index < 0:
+                step_index = 0
+            elif step_index > 88:
+                step_index = 88
+            packed |= nibble << shift
+        out.append(packed)
+    return bytes(out)
+
+
+def decode_ima_adpcm_8k_to_16k(adpcm: bytes) -> list[int]:
+    """Reference decoder matching note4_ima_adpcm.h byte-for-byte."""
+    if len(adpcm) <= 4:
+        raise ProtocolError("ADPCM stream too short")
+    predictor, step_index, reserved = struct.unpack_from("<hBB", adpcm, 0)
+    if step_index > 88 or reserved != 0:
+        raise ProtocolError("invalid ADPCM header")
+    prev = predictor
+    out: list[int] = []
+    for byte in adpcm[4:]:
+        for nibble in (byte & 0x0F, (byte >> 4) & 0x0F):
+            step = _IMA_STEP_TABLE[step_index]
+            diff = step >> 3
+            if nibble & 1:
+                diff += step >> 2
+            if nibble & 2:
+                diff += step >> 1
+            if nibble & 4:
+                diff += step
+            if nibble & 8:
+                predictor -= diff
+            else:
+                predictor += diff
+            predictor = max(-32768, min(32767, predictor))
+            step_index = max(0, min(88, step_index + _IMA_INDEX_TABLE[nibble]))
+            out.append(int((prev + predictor) / 2))  # matches C++ signed trunc-toward-zero / 2
+            out.append(predictor)
+            prev = predictor
+    return out

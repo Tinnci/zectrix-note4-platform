@@ -7,6 +7,7 @@
 
 class Note4SelfTest;
 
+namespace note4::audio { class AudioService; }
 namespace note4::display { class DisplayService; }
 namespace note4::connectivity { class ConnectivityService; }
 namespace note4::input { class InputService; }
@@ -52,6 +53,7 @@ public:
     // A contract violation stops in an assertion instead of dereferencing an
     // unchecked null implementation pointer.
     display::DisplayService& Display() const;
+    audio::AudioService& Audio() const;
     input::InputService& Input() const;
     power::PowerService& Power() const;
     time::TimeService& Time() const;

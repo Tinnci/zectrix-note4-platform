@@ -75,8 +75,25 @@ struct SleepCoverSnapshot {
     uint8_t weather_code = 0;
     int16_t weather_deci_celsius = 0;
     std::array<char, 49> weather_place{};
+    // Dynamic Home Assistant status pill / kitchen timer (mirrors 0x0105 without
+    // introducing a build dependency on note4_companion).
+    static constexpr std::size_t kMaxPillTextBytes = 36;
+    struct StatusPill {
+        bool inverted = true;
+        bool has_timer = false;
+        bool chime_on_expire = false;
+        uint8_t icon_id = 0;
+        uint32_t timer_remaining_s = 0;
+        uint32_t timer_total_s = 0;
+        std::array<char, kMaxPillTextBytes + 1> text{};
+    } pill{};
+    bool has_pill = false;
+    uint32_t pill_revision = 0;
+    int16_t panel_temp_deci_c = -32768;  // -32768 = unavailable
+    bool audio_muted = false;
+    bool quiet_hours_active = false;
     static constexpr uint8_t kCarouselCardCount = 3;
-    uint8_t carousel_card = 0;  // 0 = Clock, 1 = Weather/Alert, 2 = To-Do & Shopping
+    uint8_t carousel_card = 0;  // 0 = Clock, 1 = Weather/Alert/Timer, 2 = To-Do & Shopping
     bool sticker_mode = false;
     std::array<char, 24> sync_source{};
 };
@@ -97,6 +114,12 @@ constexpr unsigned kSleepQuoteCount = 31;
 SleepCalendar CalendarForSleep(const time::ClockSnapshot& clock);
 // Refresh shortly after the next local midnight; zero means rail-off sleep.
 uint64_t SleepRefreshDelayUs(SleepCoverStyle style, const time::ClockSnapshot& clock);
+// Power-smart fridge sticker cadence:
+//   - Quiet hours (22:30..07:30): hourly wake on the hour
+//   - Peak kitchen hours (07:30..09:30, 17:30..22:30): 1-minute ticks
+//   - Midday (09:30..17:30): 5-minute ticks
+//   - Active kitchen timer: wakes at timer expiry if sooner.
+uint64_t StickerRefreshDelayUs(const time::ClockSnapshot& clock, uint32_t timer_remaining_s = 0);
 const SleepQuote& QuoteForSleep(const SleepCalendar& calendar);
 
 enum class SleepCoverScene : uint8_t { Choose, Preview };

@@ -24,10 +24,12 @@
 #include "note4_connectivity_service.h"
 #include "note4_nfc_service.h"
 #endif
+#include "note4_audio_service.h"
 #include "note4_display_calibration_store.h"
 #include "note4_display_service.h"
 #include "note4_input_service.h"
 #include "note4_power_service.h"
+#include "note4_power_telemetry.h"
 #include "note4_self_test.h"
 #include "note4_storage_service.h"
 #include "note4_system_service.h"
@@ -107,7 +109,9 @@ struct Platform::Impl {
     std::unique_ptr<storage::StorageService> storage;
     std::unique_ptr<system::SystemService> system;
     std::unique_ptr<display::DisplayService> display;
+    std::unique_ptr<audio::AudioService> audio;
     std::unique_ptr<Note4SelfTest> diagnostics;
+    uint64_t telemetry_cursor = 0;
 #if CONFIG_NOTE4_ENABLE_USB_HOST
     host::Channel host_channel;
     host::Protocol host_protocol{host_channel};
@@ -264,6 +268,16 @@ struct Platform::Impl {
                 self.board, *self.input, *self.power, *self.time, *self.storage, *self.system));
             return self.diagnostics ? ESP_OK : ESP_ERR_NO_MEM;
         }};
+    ServiceBinding<audio::AudioService, Impl> audio_binding{
+        *this, audio, [](Impl& self) {
+            return Adopt(self.audio, [&](audio::AudioService** out) {
+                return audio::AudioService::Attach(self.board, out);
+            });
+        }, nullptr, [](Impl& self) {
+            if (self.audio) self.audio->StopAndJoin();
+            self.audio.reset();
+            return ESP_OK;
+        }};
 #if CONFIG_NOTE4_ENABLE_CONNECTIVITY
     ServiceBinding<connectivity::ConnectivityService, Impl> connectivity_binding{
         *this, connectivity, [](Impl& self) {
@@ -323,6 +337,7 @@ struct Platform::Impl {
         if (err == ESP_OK) err = registry.Register(time_binding);
         if (err == ESP_OK) err = registry.Register(system_binding);
         if (err == ESP_OK) err = registry.Register(display_binding);
+        if (err == ESP_OK) err = registry.Register(audio_binding);
         if (err == ESP_OK) err = registry.Register(diagnostics_binding);
 #if CONFIG_NOTE4_ENABLE_CONNECTIVITY
         if (err == ESP_OK) err = registry.Register(connectivity_binding);
@@ -378,6 +393,7 @@ update::Result Platform::ConfirmBoot() {
     }
 
 NOTE4_PLATFORM_ACCESSOR(display::DisplayService, Display)
+NOTE4_PLATFORM_ACCESSOR(audio::AudioService, Audio)
 NOTE4_PLATFORM_ACCESSOR(input::InputService, Input)
 NOTE4_PLATFORM_ACCESSOR(power::PowerService, Power)
 NOTE4_PLATFORM_ACCESSOR(time::TimeService, Time)
@@ -392,6 +408,26 @@ NOTE4_PLATFORM_ACCESSOR(Note4SelfTest, Diagnostics)
 
 void Platform::Poll() {
     if (!initialized_) return;
+    if (impl_->display) {
+        const auto batch = impl_->display->ReadTelemetry(impl_->telemetry_cursor);
+        impl_->telemetry_cursor = batch.next;
+        for (uint8_t i = 0; i < batch.count; ++i) {
+            const auto& f = batch.frames[i];
+            if (f.error != 0) continue;
+            const bool is_partial = f.kind == display::RefreshKind::kPartial1Bpp;
+            uint32_t energy_mj = (f.energy_uj + 500U) / 1000U;
+            if (energy_mj == 0) {
+                energy_mj = is_partial ? 18U
+                          : (f.kind == display::RefreshKind::kFull2Bpp ||
+                             f.kind == display::RefreshKind::kFull4Bpp) ? 90U : 45U;
+            }
+            const int16_t temp_deci_c =
+                (f.flags & display::PanelTemperatureRead) != 0
+                    ? static_cast<int16_t>(f.panel_temperature_centi_c / 10)
+                    : power::kPanelTempUnknown;
+            power::RecordEpdRefresh(!is_partial, energy_mj, temp_deci_c);
+        }
+    }
 #if CONFIG_NOTE4_ENABLE_CONNECTIVITY
     companion::ClockSample sample;
     if (impl_->connectivity && impl_->connectivity->TakeClockSample(&sample)) {
@@ -401,6 +437,25 @@ void Platform::Poll() {
     time::TimeSample network;
     if (impl_->connectivity && impl_->connectivity->TakeNetworkClockSample(&network))
         impl_->time->ApplySample(network);
+    connectivity::ConnectivityService::AudioCommand audio_cmd{};
+    if (impl_->connectivity && impl_->audio && impl_->connectivity->TakeAudioCommand(&audio_cmd)) {
+        const auto clock = impl_->time->Now();
+        const bool quiet = (clock.source != time::ClockSource::Uptime) &&
+                           audio::IsQuietHours(clock.value.hour, clock.value.minute);
+        if (audio_cmd.kind == connectivity::ConnectivityService::AudioCommand::Kind::kSetMute) {
+            impl_->audio->SetMuted(audio_cmd.muted);
+        } else if (audio_cmd.kind == connectivity::ConnectivityService::AudioCommand::Kind::kPlayChime) {
+            if (audio_cmd.ignore_quiet_hours || !quiet) {
+                impl_->audio->PlayChime(static_cast<audio::ChimeId>(audio_cmd.chime_id),
+                                        audio_cmd.volume);
+            }
+        } else if (audio_cmd.kind == connectivity::ConnectivityService::AudioCommand::Kind::kPlayAdpcm) {
+            if (audio_cmd.ignore_quiet_hours || !quiet) {
+                impl_->audio->PlayAdpcm8k(std::move(audio_cmd.adpcm_data),
+                                          audio_cmd.adpcm_size, audio_cmd.volume);
+            }
+        }
+    }
 #endif
     impl_->time->Poll();
     PollMaintenance();

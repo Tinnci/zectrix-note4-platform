@@ -1,11 +1,14 @@
 #include "note4_locale.h"
 #include "terminal_internal.h"
 
+#include "note4_audio_service.h"
+#include "note4_power_telemetry.h"
 #include "note4_storage_service.h"
 #include "note4_cover_image.h"
 #if CONFIG_NOTE4_ENABLE_CONNECTIVITY
 #include "note4_alert_sync.h"
 #include "note4_connectivity_service.h"
+#include "note4_status_pill_sync.h"
 #include "note4_todo_sync.h"
 #include "note4_weather_sync.h"
 #endif
@@ -128,10 +131,72 @@ app::SleepCoverSnapshot TerminalApp::ReadSleepCover() {
         }
     }
     ApplyAlertAutoFocus(alert_active, alert_auto_focus, alert_revision);
+    // Decode dynamic HA status pill & kitchen timer (0x0105).
+    std::array<uint8_t, companion::kMaxStatusPillPayloadBytes> pill_data{};
+    std::size_t pill_size = pill_data.size();
+    uint32_t pill_revision = 0;
+    companion::StatusPillSnapshot pill{};
+    timer_active_ = false;
+    timer_remaining_s_ = 0;
+    if (connectivity_ &&
+        connectivity_->ReadDurableState(companion::kStatusPillSyncKey, &pill_revision,
+            pill_data.data(), &pill_size) == companion::SyncStatus::kOk &&
+        companion::DecodeStatusPillSnapshot(pill_data.data(), pill_size, &pill)) {
+        const bool pill_active = clock_valid ? pill.Active(now_unix)
+                                             : (pill.text[0] != '\0' && pill.expires_at == 0);
+        if (pill_active) {
+            static_assert(app::SleepCoverSnapshot::kMaxPillTextBytes ==
+                          companion::kMaxStatusPillTextBytes);
+            snapshot.pill.inverted = pill.inverted;
+            snapshot.pill.has_timer = pill.has_timer;
+            snapshot.pill.chime_on_expire = pill.chime_on_expire;
+            snapshot.pill.icon_id = pill.icon_id;
+            snapshot.pill.timer_total_s = pill.timer_total_seconds;
+            snapshot.pill.timer_remaining_s = clock_valid ? pill.TimerRemainingSeconds(now_unix) : 0;
+            snapshot.pill.text = pill.text;
+            snapshot.has_pill = true;
+            snapshot.pill_revision = pill_revision;
+            timer_active_ = clock_valid && pill.TimerRunning(now_unix);
+            timer_remaining_s_ = snapshot.pill.timer_remaining_s;
+            ble_synced = true;
+        }
+        // Soft kitchen-timer completion chime (once per revision, respecting quiet hours).
+        static uint32_t last_timer_chime_rev = 0;
+        if (clock_valid && pill.has_timer && pill.chime_on_expire &&
+            pill.timer_end_unix != 0 && now_unix >= static_cast<int64_t>(pill.timer_end_unix) &&
+            now_unix < static_cast<int64_t>(pill.timer_end_unix) + 120 &&
+            pill_revision != last_timer_chime_rev) {
+            last_timer_chime_rev = pill_revision;
+            const bool quiet = audio::IsQuietHours(snapshot.clock.value.hour, snapshot.clock.value.minute);
+            if (audio_ && !quiet) {
+                audio_->PlayChime(audio::ChimeId::kTimerDone, 75);
+            }
+        }
+    }
+    // Soft weather/storm arrival chime (once per new high-severity revision, respecting quiet hours).
+    static uint32_t last_alert_chime_rev = 0;
+    if (alert_active && alert.severity >= companion::kAlertSeverityAdvisory &&
+        alert_revision != last_alert_chime_rev) {
+        last_alert_chime_rev = alert_revision;
+        const bool quiet = clock_valid &&
+            audio::IsQuietHours(snapshot.clock.value.hour, snapshot.clock.value.minute);
+        if (audio_ && !quiet) {
+            audio_->PlayChime(
+                alert.severity >= companion::kAlertSeverityStorm
+                    ? audio::ChimeId::kUrgentAlert
+                    : audio::ChimeId::kRainDrop,
+                70);
+        }
+    }
     if (ble_synced) {
         std::snprintf(snapshot.sync_source.data(), snapshot.sync_source.size(), "%s", "BLE");
     }
 #endif
+    snapshot.panel_temp_deci_c = power::ReadPowerTelemetry().panel_temp_deci_c;
+    snapshot.audio_muted = audio_ != nullptr && audio_->Muted();
+    snapshot.quiet_hours_active =
+        snapshot.clock.source != time::ClockSource::Uptime &&
+        audio::IsQuietHours(snapshot.clock.value.hour, snapshot.clock.value.minute);
     snapshot.carousel_card = ActiveCarouselCard();
     return snapshot;
 }

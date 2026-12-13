@@ -13,9 +13,11 @@ ble_gatt_chr_def kCharacteristics[] = {
         .access_cb = BleLink::Impl::Access,
         .arg = nullptr,
         .descriptors = nullptr,
-        // Link-level encryption/bonding or N4-HAB v1 Hub HMAC is strictly
+        // Link-level encryption/bonding or N4-HAB v1/v2 Hub HMAC is strictly
         // enforced in BleLink::Impl::Access and ConnectivityService Hello.
-        .flags = BLE_GATT_CHR_F_WRITE,
+        // WRITE_NO_RSP also allows BlueZ AcquireWrite MTU discovery and
+        // pipelined high-speed kStream bulk transfers (2M PHY + DLE 251).
+        .flags = BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_NO_RSP,
         .min_key_size = 0,
         .val_handle = nullptr,
         .cpfd = nullptr,

@@ -26,6 +26,7 @@
 #include "services/gatt/ble_svc_gatt.h"
 #include "note4_companion_protocol.h"
 #include "note4_hub_auth.h"
+#include "note4_power_telemetry.h"
 
 #include "note4_log_event.h"
 
@@ -36,11 +37,12 @@ namespace ble_detail {
 
 constexpr char kTag[] = "ble";
 constexpr char kDeviceName[] = "Note4";
+constexpr char kShortDeviceName[] = "N4";
 inline RTC_DATA_ATTR uint8_t kTelemetryPacket = 0;
 constexpr int32_t kDefaultPairingWindowMs = 120000;
 constexpr int32_t kReconnectAdvertisingForever = BLE_HS_FOREVER;
 constexpr uint16_t kNoConnection = BLE_HS_CONN_HANDLE_NONE;
-constexpr std::size_t kReceivedQueueCapacity = 2;
+constexpr std::size_t kReceivedQueueCapacity = 4;
 constexpr int kMaximumBondedPeers = 8;
 constexpr std::size_t kMinimumPacketCapacity =
     companion::kFragmentHeaderSize + 1;
@@ -159,6 +161,8 @@ struct BleLink::Impl {
     uint16_t transmit_frame_id = 1;
     std::size_t transmit_fragment = 0;
     std::size_t transmit_packet_capacity = 20;
+    uint16_t negotiated_mtu = 23;
+    int64_t conn_started_us = 0;
     uint32_t passkey = 0;
     bool passkey_pending = false;
     bool encrypted = false;
@@ -230,10 +234,11 @@ struct BleLink::Impl {
     bool WantFastReconnectIntervalLocked() const {
         return (beacon_template.status_flags &
                 (companion::kBeaconFlagClockInvalid |
-                 companion::kBeaconFlagLowBattRecovery)) != 0;
+                 companion::kBeaconFlagLowBattRecovery |
+                 companion::kBeaconFlagButtonSync)) != 0;
     }
 
-    std::array<uint8_t, companion::kN4HabBeaconServiceDataSize> BuildBeaconServiceData(
+    std::array<uint8_t, companion::kN4HabBeaconV2ServiceDataSize> BuildBeaconServiceDataV2(
         bool ensure_nonce) {
         companion::N4HabBeacon snapshot{};
         {
@@ -242,22 +247,48 @@ struct BleLink::Impl {
                 active_boot_nonce = GenerateNonZeroNonce();
             }
             snapshot = beacon_template;
+            snapshot.version = companion::kN4HabBeaconVersionV2;
             snapshot.boot_nonce = active_boot_nonce;
         }
-        std::array<uint8_t, companion::kN4HabBeaconServiceDataSize> encoded{};
-        companion::EncodeN4HabBeaconServiceData(snapshot, encoded.data());
+        std::array<uint8_t, companion::kN4HabBeaconV2ServiceDataSize> encoded{};
+        companion::EncodeN4HabBeaconV2ServiceData(snapshot, encoded.data());
         return encoded;
     }
 
-    int SetBeaconScanResponse() {
-        const auto svc_data = BuildBeaconServiceData(true);
+    int SetPrimaryBeaconFields() {
+        // Primary ADV_IND (29 B <= 31 B legacy BLE budget):
+        //   Flags (3 B) + Shortened Name "N4" (4 B) + 0xFC4E v2 Service Data (22 B).
+        // Passive scanners (Home Assistant habluetooth) receive every fresh
+        // nonce and live telemetry field on the very first ADV packet with zero
+        // SCAN_REQ overhead.
+        const auto svc_data = BuildBeaconServiceDataV2(true);
+        ble_hs_adv_fields fields{};
+        fields.flags = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP;
+        fields.name = reinterpret_cast<uint8_t*>(
+            const_cast<char*>(kShortDeviceName));
+        fields.name_len = sizeof(kShortDeviceName) - 1;
+        fields.name_is_complete = 0;
+        fields.svc_data_uuid16 = svc_data.data();
+        fields.svc_data_uuid16_len = svc_data.size();
+        const int result = ble_gap_adv_set_fields(&fields);
+        if (result != 0) {
+            NOTE4_LOGW(kTag, "advertising_failed", "step=primary_beacon error=%d", result);
+        }
+        return result;
+    }
+
+    int SetCompanionScanResponse() {
+        // Scan Response (25 B <= 31 B): Complete 128-bit Companion UUID (18 B) +
+        // Complete Name "Note4" (7 B). Active scanners (Android companion) merge
+        // ADV_IND + SCAN_RSP transparently.
         ble_hs_adv_fields response{};
+        response.uuids128 = const_cast<ble_uuid128_t*>(&kServiceUuid);
+        response.num_uuids128 = 1;
+        response.uuids128_is_complete = 1;
         response.name = reinterpret_cast<uint8_t*>(
             const_cast<char*>(kDeviceName));
         response.name_len = sizeof(kDeviceName) - 1;
         response.name_is_complete = 1;
-        response.svc_data_uuid16 = svc_data.data();
-        response.svc_data_uuid16_len = svc_data.size();
         const int result = ble_gap_adv_rsp_set_fields(&response);
         if (result != 0) {
             NOTE4_LOGW(kTag, "advertising_failed", "step=scan_response error=%d", result);
@@ -265,11 +296,11 @@ struct BleLink::Impl {
         return result;
     }
 
-    int UpdateScanResponse() {
+    int UpdatePrimaryBeacon() {
         if (advertise_mutex == nullptr) return BLE_HS_EBUSY;
         SemaphoreGuard adv_guard(advertise_mutex);
         if (!synchronized || telemetry_only) return 0;
-        return SetBeaconScanResponse();
+        return SetPrimaryBeaconFields();
     }
 
     // Runs outside the NimBLE host task, typically from the session owner.
@@ -311,7 +342,7 @@ struct BleLink::Impl {
         if (intent != AdvertiseIntent::kNone) {
             if (ble_gap_adv_active()) {
                 NOTE4_LOGI(kTag, "advertising_skipped", "reason=already_active");
-                if (refresh_beacon) UpdateScanResponse();
+                if (refresh_beacon) UpdatePrimaryBeacon();
                 return;
             }
             Advertise(intent == AdvertiseIntent::kPairing, window_ms);
@@ -323,7 +354,7 @@ struct BleLink::Impl {
                     Advertise(false, kDefaultPairingWindowMs);
                 }
             } else {
-                UpdateScanResponse();
+                UpdatePrimaryBeacon();
             }
         }
     }
@@ -472,11 +503,23 @@ struct BleLink::Impl {
                     if (instance->session_id == 0) ++instance->session_id;
                     session = instance->session_id;
                     instance->connection_handle = event->connect.conn_handle;
+                    instance->conn_started_us = esp_timer_get_time();
+                    instance->negotiated_mtu = 23;
+                    instance->transmit_packet_capacity = 20;
                     instance->state = BleState::kConnectedUnsecured;
                     instance->pairing_authorized = instance->pairing_requested;
                     pairing_authorized = instance->pairing_authorized;
                     instance->pairing_requested = false;
                 }
+                // Best-effort BLE 5.0 2M PHY + LE Data Length Extension (251 B)
+                // to halve airtime energy and prevent link-layer fragmentation.
+#ifdef BLE_GAP_LE_PHY_2M_MASK
+                ble_gap_set_prefered_le_phy(event->connect.conn_handle,
+                                            BLE_GAP_LE_PHY_2M_MASK,
+                                            BLE_GAP_LE_PHY_2M_MASK,
+                                            BLE_GAP_LE_PHY_CODED_ANY);
+#endif
+                ble_gap_set_data_len(event->connect.conn_handle, 251, 2120);
                 xSemaphoreGive(instance->session_event);
                 NOTE4_LOGI(kTag, "connected", "session=%lu", static_cast<unsigned long>(session));
                 if (!pairing_authorized &&
@@ -503,9 +546,16 @@ struct BleLink::Impl {
 
             case BLE_GAP_EVENT_DISCONNECT: {
                 uint32_t disconnected_session = 0;
+                int64_t conn_duration_us = 0;
                 {
                     SemaphoreGuard guard(instance->lock);
                     disconnected_session = instance->session_id;
+                    if (instance->conn_started_us > 0) {
+                        conn_duration_us = esp_timer_get_time() - instance->conn_started_us;
+                    }
+                    instance->conn_started_us = 0;
+                    instance->negotiated_mtu = 23;
+                    instance->transmit_packet_capacity = 20;
                     instance->connection_handle = kNoConnection;
                     instance->subscribed = false;
                     instance->transmit_active = false;
@@ -522,6 +572,9 @@ struct BleLink::Impl {
                     // Rotate boot_nonce after every disconnect to prevent replay.
                     instance->active_boot_nonce = 0;
                     instance->beacon_dirty.store(false, std::memory_order_release);
+                }
+                if (conn_duration_us > 0) {
+                    power::AddBleConnMs(static_cast<uint32_t>(conn_duration_us / 1000));
                 }
                 xSemaphoreGive(instance->session_event);
                 NOTE4_LOGI(kTag, "disconnected", "session=%lu reason=%d",
@@ -632,6 +685,7 @@ struct BleLink::Impl {
 
             case BLE_GAP_EVENT_MTU: {
                 SemaphoreGuard guard(instance->lock);
+                instance->negotiated_mtu = event->mtu.value;
                 instance->transmit_packet_capacity =
                     std::max<std::size_t>(kMinimumPacketCapacity,
                                           event->mtu.value - 3U);
@@ -683,27 +737,21 @@ struct BleLink::Impl {
         if (!synchronized || ble_gap_adv_active()) {
             return 0;
         }
-        ble_hs_adv_fields fields{};
-        fields.flags = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP;
+        int result = 0;
         if (telemetry_only) {
+            ble_hs_adv_fields fields{};
+            fields.flags = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP;
             fields.name = reinterpret_cast<uint8_t*>(
                 const_cast<char*>(kDeviceName));
             fields.name_len = sizeof(kDeviceName) - 1;
             fields.name_is_complete = 1;
             fields.svc_data_uuid16 = telemetry.data();
             fields.svc_data_uuid16_len = telemetry.size();
-        } else {
-            // Primary ADV carries Flags (3B) + 128-bit Companion UUID (18B) = 21B.
-            fields.uuids128 = const_cast<ble_uuid128_t*>(&kServiceUuid);
-            fields.num_uuids128 = 1;
-            fields.uuids128_is_complete = 1;
-        }
-        int result = ble_gap_adv_set_fields(&fields);
-        if (result != 0) {
-            NOTE4_LOGW(kTag, "advertising_failed", "step=fields error=%d", result);
-            return result;
-        }
-        if (telemetry_only) {
+            result = ble_gap_adv_set_fields(&fields);
+            if (result != 0) {
+                NOTE4_LOGW(kTag, "advertising_failed", "step=fields error=%d", result);
+                return result;
+            }
             ble_hs_adv_fields response{};
             result = ble_gap_adv_rsp_set_fields(&response);
             if (result != 0) {
@@ -711,9 +759,9 @@ struct BleLink::Impl {
                 return result;
             }
         } else {
-            // Scan Response carries Complete Name "Note4" (7B) + 0xFC4E N4-HAB v1
-            // Service Data (14B) = 21B (within the 31-byte legacy BLE budget).
-            result = SetBeaconScanResponse();
+            result = SetPrimaryBeaconFields();
+            if (result != 0) return result;
+            result = SetCompanionScanResponse();
             if (result != 0) return result;
         }
         bool fast_reconnect = false;

@@ -7,6 +7,8 @@
 
 #include "note4_companion_protocol.h"
 #include "note4_hub_auth.h"
+#include "note4_ima_adpcm.h"
+#include "note4_status_pill_sync.h"
 
 namespace {
 
@@ -289,6 +291,98 @@ void TestBeaconCodec() {
     N4HabBeacon bad_ver = input;
     bad_ver.version = 2;
     assert(!EncodeN4HabBeacon(bad_ver, raw.data()));
+
+    // N4-HAB v2 18-byte Primary-ADV beacon golden vector (matches Python test_note4_ble.py).
+    N4HabBeacon v2{};
+    v2.version = kN4HabBeaconVersionV2;
+    v2.status_flags = kBeaconFlagExternalPower | kBeaconFlagHubPskProvisioned |
+                      kBeaconFlagCharging | kBeaconFlagButtonSync;  // 0xb4
+    v2.battery_pct = 94;
+    v2.todo_rev_lo = 3;
+    v2.weather_rev_lo = 8;
+    v2.reserved = 2;  // alert_rev_lo
+    v2.boot_nonce = 0x11223344U;
+    v2.battery_mv = 4116;  // 0x1014
+    v2.panel_temp_deci_c = 235;  // 23.5 C = 0x00eb
+    v2.epd_refresh_cnt_lo = 17;
+    v2.wake_cnt_lo = 9;
+    v2.ui_state_flags = 1 | kBeaconStateFlagAudioMuted | kBeaconStateFlagTimerActive;  // 0x19
+    v2.pill_rev_lo = 4;
+
+    std::array<uint8_t, kN4HabBeaconV2Size> raw_v2{};
+    assert(EncodeN4HabBeaconV2(v2, raw_v2.data()));
+    const std::string v2_hex = ToHex(raw_v2.data(), raw_v2.size());
+    assert(v2_hex == "02b45e030802443322111410eb0011091904");
+    N4HabBeacon decoded_v2{};
+    assert(DecodeN4HabBeacon(raw_v2.data(), raw_v2.size(), &decoded_v2));
+    assert(decoded_v2.version == 2);
+    assert(decoded_v2.status_flags == 0xb4);
+    assert(decoded_v2.battery_pct == 94);
+    assert(decoded_v2.battery_mv == 4116);
+    assert(decoded_v2.panel_temp_deci_c == 235);
+    assert(decoded_v2.epd_refresh_cnt_lo == 17);
+    assert(decoded_v2.wake_cnt_lo == 9);
+    assert(decoded_v2.ui_state_flags == 0x19);
+    assert(decoded_v2.pill_rev_lo == 4);
+    assert(decoded_v2.boot_nonce == 0x11223344U);
+
+    // 36-byte HelloAckTelemetry TLV (type = 7) golden vector.
+    HelloAckTelemetry tel{};
+    tel.last_wake_reason = 3;
+    tel.battery_mv = 4116;
+    tel.panel_temp_deci_c = 230;
+    tel.battery_pct = 97;
+    tel.power_flags = kTelemetryFlagExternal | kTelemetryFlagChargeFull;
+    tel.wake_count = 42;
+    tel.active_ms_total = 123456;
+    tel.ble_conn_ms_total = 4567;
+    tel.epd_energy_mj_total = 890;
+    tel.epd_full_count = 4;
+    tel.epd_partial_count = 19;
+    tel.audio_pa_ms_total = 1500;
+    tel.free_heap_kb = 210;
+    tel.ble_mtu = 256;
+    std::array<uint8_t, kHelloAckTelemetryValueSize> tel_buf{};
+    assert(EncodeHelloAckTelemetry(tel, tel_buf.data()));
+    HelloAckTelemetry tel_dec{};
+    assert(DecodeHelloAckTelemetry(tel_buf.data(), tel_buf.size(), &tel_dec));
+    assert(tel_dec.battery_mv == 4116 && tel_dec.panel_temp_deci_c == 230);
+    assert(tel_dec.wake_count == 42 && tel_dec.active_ms_total == 123456);
+    assert(tel_dec.epd_full_count == 4 && tel_dec.epd_partial_count == 19);
+    assert(tel_dec.audio_pa_ms_total == 1500 && tel_dec.ble_mtu == 256);
+
+    // 0x0105 StatusPillSnapshot golden vector (UTF-8 + countdown timer).
+    StatusPillSnapshot pill{};
+    pill.inverted = true;
+    pill.has_timer = true;
+    pill.chime_on_expire = true;
+    pill.icon_id = 2;
+    pill.updated_at = 1797170000U;
+    pill.expires_at = 1797173600U;
+    pill.timer_end_unix = 1797170720U;
+    pill.timer_total_seconds = 720U;
+    std::snprintf(pill.text.data(), pill.text.size(), "%s", "洗衣机");
+    std::array<uint8_t, kMaxStatusPillPayloadBytes> pill_buf{};
+    std::size_t pill_len = 0;
+    assert(EncodeStatusPillSnapshot(pill, pill_buf.data(), pill_buf.size(), &pill_len));
+    assert(pill_len == 29);
+    StatusPillSnapshot pill_dec{};
+    assert(DecodeStatusPillSnapshot(pill_buf.data(), pill_len, &pill_dec));
+    assert(pill_dec.inverted && pill_dec.has_timer && pill_dec.chime_on_expire);
+    assert(pill_dec.icon_id == 2 && pill_dec.timer_total_seconds == 720U);
+    assert(pill_dec.TimerRemainingSeconds(1797170120) == 600U);
+    assert(std::strcmp(pill_dec.text.data(), "洗衣机") == 0);
+
+    // IMA-ADPCM 8kHz -> 16kHz decoder sanity & determinism check.
+    const std::array<uint8_t, 6> adpcm{0x00, 0x00, 0x00, 0x00, 0x74, 0x9b};
+    ImaAdpcmState adpcm_state{};
+    assert(InitImaAdpcmState(adpcm.data(), adpcm.size(), &adpcm_state));
+    int16_t prev = 0;
+    std::array<int16_t, 8> pcm_out{};
+    const std::size_t n = DecodeImaAdpcmChunk8kTo16k(
+        adpcm.data() + 4, 2, adpcm_state, prev, pcm_out.data(), pcm_out.size());
+    assert(n == 8);
+    assert(pcm_out[1] > 0 && pcm_out[3] > pcm_out[1]);
 }
 
 }  // namespace

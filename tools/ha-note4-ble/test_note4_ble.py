@@ -1212,6 +1212,163 @@ class TestNote4BleIntegration(unittest.TestCase):
         self.assertIn("send_alert:", services_text)
         for field in ("title:", "body:", "severity:", "wmo_code:", "ttl_minutes:", "auto_focus:"):
             self.assertIn(field, services_text)
+        for svc in ("set_status_pill:", "play_chime:", "speak:", "set_audio_mute:"):
+            self.assertIn(svc, services_text)
+
+    def test_n4hab_v2_beacon_telemetry_pill_audio_and_mtu(self) -> None:
+        from custom_components.note4_ble.protocol import (
+            COMMAND_AUDIO_MUTE_MESSAGE_TYPE,
+            COMMAND_PLAY_CHIME_MESSAGE_TYPE,
+            HELLO_ACK_TELEMETRY_TYPE,
+            HelloAckTelemetry,
+            StatusPillSnapshot,
+            build_audio_mute_frame,
+            build_audio_stream_begin_frame,
+            build_audio_stream_chunk_frame,
+            build_audio_stream_end_frame,
+            build_play_chime_frame,
+            decode_hello_ack_telemetry,
+            decode_ima_adpcm_8k_to_16k,
+            decode_status_pill_snapshot,
+            encode_hello_ack_telemetry,
+            encode_ima_adpcm_8k,
+            encode_status_pill_snapshot,
+            encode_tlv,
+            parse_audio_stream_ack,
+            parse_command_status_reply,
+        )
+        from custom_components.note4_ble.sync_manager import acquire_client_mtu
+        import math
+
+        # 1. Exact C++ golden vector parity for 18-byte N4-HAB v2 Primary ADV beacon
+        raw_v2 = bytes.fromhex("02b45e030802443322111410eb0011091904")
+        beacon = parse_n4hab_beacon(raw_v2)
+        self.assertIsNotNone(beacon)
+        assert beacon is not None
+        self.assertEqual(beacon.version, 2)
+        self.assertEqual(beacon.battery_pct, 94)
+        self.assertEqual(beacon.battery_mv, 4116)
+        self.assertEqual(beacon.panel_temp_c, 23.5)
+        self.assertTrue(beacon.charging)
+        self.assertTrue(beacon.button_sync_req)
+        self.assertTrue(beacon.audio_muted)
+        self.assertTrue(beacon.timer_active)
+        self.assertEqual(beacon.active_card, 1)
+        self.assertEqual(beacon.alert_rev_lo, 2)
+        self.assertEqual(beacon.pill_rev_lo, 4)
+        self.assertEqual(beacon.boot_nonce, 0x11223344)
+
+        # 2. 36-byte HelloAckTelemetry TLV round-trip & power estimator
+        tel = HelloAckTelemetry(
+            last_wake_reason=3,
+            battery_mv=4116,
+            panel_temp_deci_c=230,
+            battery_pct=97,
+            power_flags=0x05,
+            wake_count=42,
+            active_ms_total=123456,
+            ble_conn_ms_total=4567,
+            epd_energy_mj_total=890,
+            epd_full_count=4,
+            epd_partial_count=19,
+            audio_pa_ms_total=1500,
+            free_heap_kb=210,
+            ble_mtu=256,
+        )
+        tel_bytes = encode_hello_ack_telemetry(tel)
+        self.assertEqual(len(tel_bytes), 36)
+        self.assertEqual(decode_hello_ack_telemetry(tel_bytes), tel)
+
+        # 3. 0x0105 StatusPillSnapshot round-trip matching C++ length & bytes
+        pill = StatusPillSnapshot(
+            text="洗衣机",
+            inverted=True,
+            has_timer=True,
+            chime_on_expire=True,
+            icon_id=2,
+            updated_at=1797170000,
+            expires_at=1797173600,
+            timer_end_unix=1797170720,
+            timer_total_seconds=720,
+        )
+        pill_bytes = encode_status_pill_snapshot(pill)
+        self.assertEqual(len(pill_bytes), 29)
+        self.assertEqual(decode_status_pill_snapshot(pill_bytes), pill)
+
+        # 4. Audio command & stream frames
+        chime_f = decode_frame(build_play_chime_frame(chime_id=2, volume=65, sequence=5))
+        self.assertEqual(chime_f.header.message_class, MessageClass.COMMAND)
+        self.assertEqual(chime_f.header.message_type, COMMAND_PLAY_CHIME_MESSAGE_TYPE)
+        mute_f = decode_frame(build_audio_mute_frame(muted=True, sequence=6))
+        self.assertEqual(mute_f.header.message_type, COMMAND_AUDIO_MUTE_MESSAGE_TYPE)
+
+        # 5. IMA-ADPCM 8kHz encode -> 16kHz decode round-trip
+        pcm_samples = [int(12000 * math.sin(2.0 * math.pi * 440.0 * i / 8000.0)) for i in range(161)]
+        pcm_raw = struct.pack(f"<{len(pcm_samples)}h", *pcm_samples)
+        adpcm = encode_ima_adpcm_8k(pcm_raw)
+        self.assertEqual(len(adpcm), 4 + 80)
+        pcm_16k = decode_ima_adpcm_8k_to_16k(adpcm)
+        self.assertEqual(len(pcm_16k), 320)
+        self.assertGreater(max(pcm_16k), 8000)
+        self.assertLess(min(pcm_16k), -8000)
+
+        # 6. acquire_client_mtu calls _acquire_mtu when _mtu_size is None
+        class _FakeBackend:
+            _mtu_size = None
+            called = False
+
+            async def _acquire_mtu(self) -> None:
+                self.called = True
+                self._mtu_size = 256
+
+        class _FakeClient:
+            def __init__(self) -> None:
+                self._backend = _FakeBackend()
+
+            @property
+            def mtu_size(self) -> int:
+                return self._backend._mtu_size or 23
+
+        fake = _FakeClient()
+        acquired = asyncio.run(acquire_client_mtu(fake))
+        self.assertTrue(fake._backend.called)
+        self.assertEqual(acquired, 256)
+
+        # 7. Manager beacon ingestion + power estimator
+        mgr = Note4BleSyncManager(
+            None,
+            entry_id="test",
+            mac="44:B1:76:AF:F2:42",
+            todo_entities=[],
+            weather_entity=None,
+            weather_place=None,
+        )
+        mgr._update_beacon_state(beacon)
+        self.assertEqual(mgr.battery_mv, 4116)
+        self.assertEqual(mgr.panel_temp_c, 23.5)
+        self.assertEqual(mgr.should_connect_for_beacon(beacon), (True, "beacon_button_sync"))
+        mgr._ingest_hello_ack_telemetry(tel, now_s=1000.0)
+        tel2 = HelloAckTelemetry(
+            last_wake_reason=3,
+            battery_mv=4110,
+            panel_temp_deci_c=232,
+            battery_pct=96,
+            power_flags=0x00,
+            wake_count=43,
+            active_ms_total=124456,
+            ble_conn_ms_total=4667,
+            epd_energy_mj_total=908,
+            epd_full_count=4,
+            epd_partial_count=20,
+            audio_pa_ms_total=1500,
+            free_heap_kb=208,
+            ble_mtu=256,
+        )
+        mgr._ingest_hello_ack_telemetry(tel2, now_s=1060.0)
+        self.assertIsNotNone(mgr.estimated_power_mw)
+        self.assertGreater(mgr.estimated_power_mw or 0.0, 0.0)
+        self.assertEqual(mgr.epd_total_refreshes, 24)
+        self.assertEqual(mgr.last_ble_mtu, 256)
 
 
 if __name__ == "__main__":
