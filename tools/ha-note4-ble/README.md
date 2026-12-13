@@ -22,12 +22,23 @@ and requires **no long-lived HA API token**.
   with single-flight locking, 30 s cooldown, and exponential backoff up to 600 s.
 - **Zero-token local data access**: Reads `todo.*` lists (`todo.get_items`), `weather.*`
   states, and local timezone directly inside Home Assistant.
+- **Automatic Weather/Storm Alert Interrupt (`0x0104`)**: Synthesizes durable alert
+  snapshots (`ALERT_SYNC_KEY = 0x0104`) from HA `weather.*` warnings/alerts,
+  thunderstorms/heavy rain (severity `3`), rain/drizzle/snow (severity `2`), and
+  rapid temperature drops (`>= 5.0°C`, severity `2`), automatically clearing
+  (`severity = 0`) when weather clears so Note4 returns cleanly to Card 0 Clock.
+  Pending alerts also trigger an immediate BLE connect on Note4's next `0xFC4E` beacon.
 - **Diagnostic sensor attributes (`sensor.note4_ble_status`)**: Exposes
-  `battery_pct`, `clock_invalid`, `hub_psk_configured`, beacon `rev_lo` values, and
-  sync revisions/timestamps.
+  `battery_pct`, `clock_invalid`, `hub_psk_configured`, beacon `rev_lo` values,
+  `alert_active`, `alert_severity`, `alert_title`, `alert_revision`,
+  `alert_acked_revision`, and sync revisions/timestamps.
 - **Services**:
   - `note4_ble.sync_now`: trigger an immediate sync (optional `force: true`).
   - `note4_ble.enroll`: supply a one-time pairing `generation` + 32-hex `token_hex`.
+  - `note4_ble.send_alert`: push a custom fridge/weather alert (`title`, `body`,
+    `severity=2`, `wmo_code=95`, `ttl_minutes=120`, `auto_focus=true`) to Note4
+    immediately (preserved against auto-synthesis until expiry), or pass
+    `severity: 0` to clear any active alert.
 
 ## YAML Package Example (`config/packages/note4_ble.yaml`)
 ```yaml
@@ -40,6 +51,27 @@ note4_ble:
   weather_entity: weather.jingan
   weather_place: "静安"
   clock_sync_interval: 1800
+```
+
+## Custom Alert Service Example
+```yaml
+service: note4_ble.send_alert
+data:
+  title: "雷阵雨提醒 · 静安 11°C"
+  body: |-
+    出门请带伞
+    睡前请关好门窗
+  severity: 3
+  wmo_code: 95
+  ttl_minutes: 120
+  auto_focus: true
+```
+
+To clear an active alert manually:
+```yaml
+service: note4_ble.send_alert
+data:
+  severity: 0
 ```
 
 ## Unit Tests

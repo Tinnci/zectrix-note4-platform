@@ -21,6 +21,8 @@ from typing import Any, Awaitable, Callable
 
 from .const import (
     CONNECT_TIMEOUT_S,
+    DEFAULT_ALERT_TTL_MINUTES,
+    DEFAULT_ALERT_TTL_S,
     DEFAULT_CLOCK_SYNC_INTERVAL_S,
     DEFAULT_WEATHER_TTL_S,
     DOMAIN,
@@ -31,14 +33,22 @@ from .const import (
     STORAGE_VERSION,
 )
 from .protocol import (
+    ALERT_MAX_BODY_BYTES,
+    ALERT_MAX_TITLE_BYTES,
+    ALERT_SEVERITY_ADVISORY,
+    ALERT_SEVERITY_NONE,
+    ALERT_SEVERITY_STORM,
+    ALERT_SYNC_KEY,
     HELLO_ACK_STATUS_OK,
     N4HAB_BEACON_SERVICE_UUID,
     N4HAB_BEACON_SHORT_UUID,
     NOTE_TO_PHONE_UUID,
     PHONE_TO_NOTE_UUID,
     TODO_SYNC_KEY,
+    VALID_WMO_CODES,
     WEATHER_MAX_TTL_SECONDS,
     WEATHER_SYNC_KEY,
+    AlertSnapshot,
     ClockSample,
     FragmentReassembler,
     Frame,
@@ -52,7 +62,10 @@ from .protocol import (
     build_durable_state_put_frame,
     build_hello_frame,
     compute_hub_hmac,
+    decode_alert_snapshot,
     decode_frame,
+    decode_weather_snapshot,
+    encode_alert_snapshot,
     encode_fragments,
     encode_todo_snapshot,
     encode_weather_snapshot,
@@ -61,6 +74,7 @@ from .protocol import (
     parse_hello_ack,
     parse_hub_psk,
     parse_n4hab_beacon,
+    sanitize_utf8_multiline,
     sanitize_utf8_text,
 )
 
@@ -208,6 +222,158 @@ def weather_content_hash(weather: WeatherSnapshot) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
+_STORM_THUNDER_WMO_CODES: frozenset[int] = frozenset({95, 96, 99})
+_STORM_HEAVY_RAIN_WMO_CODES: frozenset[int] = frozenset({57, 65, 67, 82})
+_STORM_WMO_CODES: frozenset[int] = _STORM_THUNDER_WMO_CODES | _STORM_HEAVY_RAIN_WMO_CODES
+
+_ADVISORY_SNOW_WMO_CODES: frozenset[int] = frozenset({71, 73, 75, 77, 85, 86})
+_ADVISORY_RAIN_WMO_CODES: frozenset[int] = frozenset({51, 53, 55, 56, 61, 63, 66, 80, 81})
+_ADVISORY_PRECIP_WMO_CODES: frozenset[int] = _ADVISORY_RAIN_WMO_CODES | _ADVISORY_SNOW_WMO_CODES
+
+_WARNING_ATTR_KEYS: tuple[str, ...] = ("warning", "alert", "alarm")
+_EMPTY_WARNING_VALUES: frozenset[str] = frozenset({"", "none", "null", "n/a", "false", "无"})
+_TEMP_DROP_ALERT_THRESHOLD_DECI_C = 50  # >= 5.0°C drop
+
+
+def _extract_raw_warning(raw_attributes: dict[str, Any] | None) -> str | None:
+    """Extract a non-empty weather warning/alert/alarm string from HA attributes."""
+    if not isinstance(raw_attributes, dict):
+        return None
+    for key in _WARNING_ATTR_KEYS:
+        val = raw_attributes.get(key)
+        if val is None or isinstance(val, bool):
+            continue
+        text = ""
+        if isinstance(val, str):
+            text = val.strip()
+        elif isinstance(val, list) and val:
+            first = val[0]
+            if isinstance(first, str):
+                text = first.strip()
+            elif isinstance(first, dict):
+                parts = [
+                    str(first.get(k) or "").strip()
+                    for k in ("title", "headline", "type", "text", "description", "message")
+                ]
+                parts = [p for p in parts if p]
+                if parts:
+                    text = "\n".join(parts[:2])
+        elif isinstance(val, dict):
+            parts = [
+                str(val.get(k) or "").strip()
+                for k in ("title", "headline", "type", "text", "description", "message")
+            ]
+            parts = [p for p in parts if p]
+            if parts:
+                text = "\n".join(parts[:2])
+        if not text or text.lower() in _EMPTY_WARNING_VALUES:
+            continue
+        cleaned = sanitize_utf8_multiline(text, ALERT_MAX_BODY_BYTES).decode("utf-8")
+        if cleaned:
+            return cleaned
+    return None
+
+
+def _format_alert_title(prefix: str, place: str, temp_str: str) -> str:
+    clean_place = sanitize_utf8_text(place, 24).decode("utf-8") or "Home"
+    full = f"{prefix} · {clean_place} {temp_str}"
+    if len(sanitize_utf8_text(full, ALERT_MAX_TITLE_BYTES)) == len(full.encode("utf-8")):
+        return full
+    overhead = len(f"{prefix} ·  {temp_str}".encode("utf-8"))
+    budget = ALERT_MAX_TITLE_BYTES - overhead
+    if budget > 0:
+        short_place = sanitize_utf8_text(clean_place, budget).decode("utf-8")
+        if short_place:
+            return f"{prefix} · {short_place} {temp_str}"
+    return sanitize_utf8_text(f"{prefix} {temp_str}", ALERT_MAX_TITLE_BYTES).decode("utf-8")
+
+
+def synthesize_weather_alert(
+    weather: WeatherSnapshot,
+    previous_deci_c: int | None,
+    raw_attributes: dict[str, Any],
+    *,
+    now: int,
+) -> AlertSnapshot:
+    """Synthesize a 0x0104 AlertSnapshot from live HA weather state and temp shift."""
+    ts = int(now)
+    code = weather.code if weather.code in VALID_WMO_CODES else 0
+    temp_str = f"{round(weather.deci_celsius / 10.0)}°C"
+    expires_at = ts + DEFAULT_ALERT_TTL_S
+
+    warning_text = _extract_raw_warning(raw_attributes)
+    if warning_text:
+        return AlertSnapshot(
+            severity=ALERT_SEVERITY_STORM,
+            wmo_code=code,
+            auto_focus=True,
+            issued_at=ts,
+            expires_at=expires_at,
+            title=_format_alert_title("气象预警", weather.place, temp_str),
+            body=warning_text,
+        )
+
+    if code in _STORM_WMO_CODES:
+        prefix = "雷阵雨提醒" if code in _STORM_THUNDER_WMO_CODES else "强降雨提醒"
+        return AlertSnapshot(
+            severity=ALERT_SEVERITY_STORM,
+            wmo_code=code,
+            auto_focus=True,
+            issued_at=ts,
+            expires_at=expires_at,
+            title=_format_alert_title(prefix, weather.place, temp_str),
+            body="出门请带伞\n睡前请关好门窗",
+        )
+
+    if code in _ADVISORY_PRECIP_WMO_CODES:
+        prefix = "降雪提醒" if code in _ADVISORY_SNOW_WMO_CODES else "降雨提醒"
+        return AlertSnapshot(
+            severity=ALERT_SEVERITY_ADVISORY,
+            wmo_code=code,
+            auto_focus=True,
+            issued_at=ts,
+            expires_at=expires_at,
+            title=_format_alert_title(prefix, weather.place, temp_str),
+            body="出门请带伞\n注意路面湿滑",
+        )
+
+    if (
+        previous_deci_c is not None
+        and (previous_deci_c - weather.deci_celsius) >= _TEMP_DROP_ALERT_THRESHOLD_DECI_C
+    ):
+        return AlertSnapshot(
+            severity=ALERT_SEVERITY_ADVISORY,
+            wmo_code=code,
+            auto_focus=True,
+            issued_at=ts,
+            expires_at=expires_at,
+            title=_format_alert_title("降温提醒", weather.place, temp_str),
+            body="气温骤降\n出门注意添衣",
+        )
+
+    return AlertSnapshot(
+        severity=ALERT_SEVERITY_NONE,
+        wmo_code=code,
+        auto_focus=False,
+        issued_at=ts,
+        expires_at=0,
+        title="",
+        body="",
+    )
+
+
+def alert_content_hash(alert: AlertSnapshot) -> str:
+    if alert.severity <= ALERT_SEVERITY_NONE:
+        return hashlib.sha256(b"0|0||").hexdigest()
+    title_clean = sanitize_utf8_text(alert.title, ALERT_MAX_TITLE_BYTES).decode("utf-8")
+    body_clean = sanitize_utf8_multiline(alert.body, ALERT_MAX_BODY_BYTES).decode("utf-8")
+    raw = (
+        f"{int(alert.severity)}|{int(alert.wmo_code)}|"
+        f"{int(bool(alert.auto_focus))}|{title_clean}|{body_clean}"
+    )
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
 def build_local_clock_sample(now_dt: datetime | None = None) -> ClockSample:
     dt = now_dt if now_dt is not None else datetime.now().astimezone()
     if dt.tzinfo is None:
@@ -241,7 +407,7 @@ class DurableSyncState:
             except (TypeError, ValueError):
                 continue
             if isinstance(entry, dict):
-                self.keys[key] = {
+                loaded_entry: dict[str, Any] = {
                     "revision": int(entry.get("revision", 0)),
                     "acked_revision": int(entry.get("acked_revision", 0)),
                     "content_hash": str(entry.get("content_hash", "")),
@@ -249,6 +415,13 @@ class DurableSyncState:
                     "updated_at": int(entry.get("updated_at", 0)),
                     "expires_at": int(entry.get("expires_at", 0)),
                 }
+                if key == ALERT_SYNC_KEY:
+                    loaded_entry["manual"] = bool(entry.get("manual", False))
+                    if "severity" in entry:
+                        loaded_entry["severity"] = int(entry.get("severity", 0))
+                    if "title" in entry:
+                        loaded_entry["title"] = str(entry.get("title", ""))
+                self.keys[key] = loaded_entry
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -314,6 +487,74 @@ class DurableSyncState:
             "payload_hex": payload.hex(),
             "updated_at": weather.observed_at,
             "expires_at": weather.expires_at,
+        }
+        return True
+
+    def get_alert_snapshot(self) -> AlertSnapshot | None:
+        entry = self.keys.get(ALERT_SYNC_KEY)
+        if not entry or not entry.get("payload_hex"):
+            return None
+        try:
+            return decode_alert_snapshot(bytes.fromhex(entry["payload_hex"]))
+        except (ValueError, ProtocolError):
+            return None
+
+    def is_manual_alert_active(self, *, now: int | None = None) -> bool:
+        entry = self.keys.get(ALERT_SYNC_KEY)
+        if not entry or not entry.get("manual"):
+            return False
+        ts = int(now if now is not None else time.time())
+        snap = self.get_alert_snapshot()
+        return snap is not None and snap.is_active(ts)
+
+    def update_alert(
+        self,
+        alert: AlertSnapshot,
+        *,
+        now: int | None = None,
+        force: bool = False,
+        manual: bool = False,
+    ) -> bool:
+        ts = int(now if now is not None else time.time())
+        existing = self.keys.get(ALERT_SYNC_KEY)
+
+        # Protect active manual alerts from automatic weather synthesis until expiry.
+        if not manual and self.is_manual_alert_active(now=ts):
+            return False
+
+        digest = alert_content_hash(alert)
+        expired = (
+            existing is not None
+            and alert.severity > ALERT_SEVERITY_NONE
+            and existing.get("expires_at", 0) != 0
+            and existing["expires_at"] <= ts
+        )
+        if (
+            not force
+            and not expired
+            and existing is not None
+            and existing["content_hash"] == digest
+            and existing["payload_hex"]
+        ):
+            desired_manual = bool(manual and alert.severity > ALERT_SEVERITY_NONE)
+            if existing.get("manual") != desired_manual:
+                existing["manual"] = desired_manual
+            return False
+
+        payload = encode_alert_snapshot(alert)
+        title_clean = sanitize_utf8_text(alert.title, ALERT_MAX_TITLE_BYTES).decode("utf-8")
+        next_rev = (existing["revision"] + 1) if existing else 1
+        acked = existing["acked_revision"] if existing else 0
+        self.keys[ALERT_SYNC_KEY] = {
+            "revision": next_rev,
+            "acked_revision": acked,
+            "content_hash": digest,
+            "payload_hex": payload.hex(),
+            "updated_at": alert.issued_at,
+            "expires_at": alert.expires_at,
+            "severity": int(alert.severity),
+            "title": title_clean,
+            "manual": bool(manual and alert.severity > ALERT_SEVERITY_NONE),
         }
         return True
 
@@ -525,10 +766,27 @@ class Note4BleSyncManager:
         self.last_rssi: int | None = None
         self.todo_item_count: int = 0
         self.last_sync_reason: str | None = None
+        self._last_weather_deci_c: int | None = None
+        self._previous_weather_deci_c: int | None = None
+        self._temp_drop_baseline_expires_at: int = 0
 
     @property
     def hub_psk_configured(self) -> bool:
         return self._hub_psk is not None
+
+    def alert_status(self, *, now: int | None = None) -> dict[str, Any]:
+        """Return diagnostic alert attributes for sensor.note4_ble_status."""
+        ts = int(now if now is not None else time.time())
+        entry = self.state.keys.get(ALERT_SYNC_KEY)
+        snap = self.state.get_alert_snapshot()
+        active = bool(snap is not None and snap.is_active(ts))
+        return {
+            "alert_active": active,
+            "alert_severity": snap.severity if active else ALERT_SEVERITY_NONE,
+            "alert_title": snap.title if active else "",
+            "alert_revision": entry["revision"] if entry else 0,
+            "alert_acked_revision": entry["acked_revision"] if entry else 0,
+        }
 
     def add_listener(self, callback: Callable[[], None]) -> Callable[[], None]:
         self._listeners.append(callback)
@@ -555,6 +813,13 @@ class Note4BleSyncManager:
         self._store = Store(self.hass, STORAGE_VERSION, safe_key)
         loaded = await self._store.async_load()
         self.state = DurableSyncState(loaded if isinstance(loaded, dict) else None)
+        weather_entry = self.state.keys.get(WEATHER_SYNC_KEY)
+        if weather_entry and weather_entry.get("payload_hex"):
+            try:
+                prev_weather = decode_weather_snapshot(bytes.fromhex(weather_entry["payload_hex"]))
+                self._last_weather_deci_c = prev_weather.deci_celsius
+            except (ValueError, ProtocolError):
+                pass
         await self._save_state()
 
         # Subscribe to entity state changes (event-driven, zero polling)
@@ -641,6 +906,7 @@ class Note4BleSyncManager:
 
     def _reconcile_beacon_resets(self, beacon: N4HabBeacon) -> None:
         """Reset acked_revision=0 if Note4 reports rev_lo==0 (or rolled-back rev) after flash/reset."""
+        any_reset = False
         for key, beacon_rev_lo in (
             (TODO_SYNC_KEY, beacon.todo_rev_lo),
             (WEATHER_SYNC_KEY, beacon.weather_rev_lo),
@@ -663,6 +929,12 @@ class Note4BleSyncManager:
                     acked_rev,
                 )
                 self.state.reset_acked_revision(key)
+                any_reset = True
+
+        if any_reset:
+            alert_snap = self.state.get_alert_snapshot()
+            if alert_snap is not None and alert_snap.is_active(int(time.time())):
+                self.state.reset_acked_revision(ALERT_SYNC_KEY)
 
     def should_connect_for_beacon(
         self,
@@ -683,6 +955,13 @@ class Note4BleSyncManager:
         weather_rev = weather_entry["revision"] if weather_entry else 0
         if weather_rev > 0 and (weather_rev & 0xFF) != beacon.weather_rev_lo:
             return True, f"beacon_weather_rev({weather_rev & 0xFF}!={beacon.weather_rev_lo})"
+        alert_entry = self.state.keys.get(ALERT_SYNC_KEY)
+        if (
+            alert_entry is not None
+            and alert_entry["revision"] > alert_entry["acked_revision"]
+            and alert_entry["payload_hex"]
+        ):
+            return True, f"beacon_alert_pending(r{alert_entry['revision']})"
         if self.state.clock_sync_due(self.clock_sync_interval, now=now):
             return True, "clock_due"
         if self._enrollment_proof is not None:
@@ -762,21 +1041,106 @@ class Note4BleSyncManager:
         if self.weather_entity:
             st = self.hass.states.get(self.weather_entity)
             if st is not None:
+                raw_attrs = dict(st.attributes)
                 snap = parse_ha_weather_state(
                     st.state,
-                    dict(st.attributes),
+                    raw_attrs,
                     place_override=self.weather_place,
                     ttl_seconds=self.weather_ttl,
                     now=now_ts,
                 )
-                if snap is not None and self.state.update_weather(
-                    snap, now=now_ts, force=force
-                ):
-                    any_changed = True
+                if snap is not None:
+                    if self.state.update_weather(snap, now=now_ts, force=force):
+                        any_changed = True
+
+                    if self._last_weather_deci_c is not None:
+                        if snap.deci_celsius < self._last_weather_deci_c:
+                            if (
+                                self._previous_weather_deci_c is None
+                                or self._last_weather_deci_c > self._previous_weather_deci_c
+                            ):
+                                self._previous_weather_deci_c = self._last_weather_deci_c
+                        elif snap.deci_celsius > self._last_weather_deci_c:
+                            self._previous_weather_deci_c = self._last_weather_deci_c
+                            self._temp_drop_baseline_expires_at = 0
+                        elif (
+                            self._temp_drop_baseline_expires_at != 0
+                            and now_ts >= self._temp_drop_baseline_expires_at
+                        ):
+                            self._previous_weather_deci_c = snap.deci_celsius
+                            self._temp_drop_baseline_expires_at = 0
+                    self._last_weather_deci_c = snap.deci_celsius
+
+                    alert = synthesize_weather_alert(
+                        snap,
+                        self._previous_weather_deci_c,
+                        raw_attrs,
+                        now=now_ts,
+                    )
+                    if (
+                        alert.severity == ALERT_SEVERITY_ADVISORY
+                        and alert.title.startswith("降温提醒")
+                        and self._temp_drop_baseline_expires_at == 0
+                    ):
+                        self._temp_drop_baseline_expires_at = alert.expires_at
+                    elif alert.severity == ALERT_SEVERITY_NONE:
+                        self._temp_drop_baseline_expires_at = 0
+
+                    if self.state.update_alert(alert, now=now_ts, force=force, manual=False):
+                        any_changed = True
+                        if alert.severity > ALERT_SEVERITY_NONE and self.last_error is None:
+                            self._next_allowed_attempt_mono = 0.0
 
         if any_changed:
             await self._save_state()
         return any_changed
+
+    async def async_send_alert(
+        self,
+        *,
+        title: str = "",
+        body: str = "",
+        severity: int = ALERT_SEVERITY_ADVISORY,
+        wmo_code: int = 95,
+        ttl_minutes: int = DEFAULT_ALERT_TTL_MINUTES,
+        auto_focus: bool = True,
+        now: int | None = None,
+    ) -> dict[str, Any]:
+        """Queue a manual 0x0104 alert (or severity=0 clear) and trigger immediate BLE sync."""
+        ts = int(now if now is not None else time.time())
+        sev = int(severity)
+        code = int(wmo_code)
+        if sev == ALERT_SEVERITY_NONE:
+            alert = AlertSnapshot(
+                severity=ALERT_SEVERITY_NONE,
+                wmo_code=code if code in VALID_WMO_CODES else 0,
+                auto_focus=False,
+                issued_at=ts,
+                expires_at=0,
+                title="",
+                body="",
+            )
+        else:
+            ttl_s = max(0, int(ttl_minutes)) * 60
+            alert = AlertSnapshot(
+                severity=sev,
+                wmo_code=code,
+                auto_focus=bool(auto_focus),
+                issued_at=ts,
+                expires_at=(ts + ttl_s) if ttl_s > 0 else 0,
+                title=title,
+                body=body,
+            )
+        self.state.update_alert(alert, now=ts, force=True, manual=True)
+        await self._save_state()
+        self._next_allowed_attempt_mono = 0.0
+        self._backoff_s = INITIAL_BACKOFF_S
+        self._notify_listeners()
+        return await self.async_sync(
+            force=False,
+            trigger_reason="send_alert" if sev > ALERT_SEVERITY_NONE else "send_alert_clear",
+            refresh_payloads=False,
+        )
 
     async def async_sync(
         self,
@@ -784,6 +1148,7 @@ class Note4BleSyncManager:
         force: bool = False,
         trigger_reason: str = "manual",
         connect_override: bool = False,
+        refresh_payloads: bool = True,
     ) -> dict[str, Any]:
         """Connect to Note4 via HA's Bluetooth connection manager and push updates."""
         from bleak import BleakClient
@@ -801,7 +1166,8 @@ class Note4BleSyncManager:
                         self._update_beacon_state(latest_beacon)
                         self._reconcile_beacon_resets(latest_beacon)
 
-            await self.async_refresh_payloads(force=force)
+            if refresh_payloads:
+                await self.async_refresh_payloads(force=force)
             due, reason = self.state.sync_due(self.clock_sync_interval, force=force)
             if not due and self._enrollment_proof is None:
                 if connect_override or self.clock_invalid or self.low_batt_recovery:
@@ -825,7 +1191,11 @@ class Note4BleSyncManager:
             if ble_device is None:
                 self.status = "waiting_for_device"
                 self.last_error = "Note4 not currently advertising as connectable"
-                self._next_allowed_attempt_mono = time.monotonic() + MIN_SYNC_COOLDOWN_S
+                self._next_allowed_attempt_mono = (
+                    0.0
+                    if trigger_reason.startswith("send_alert")
+                    else time.monotonic() + MIN_SYNC_COOLDOWN_S
+                )
                 self._notify_listeners()
                 return {"skipped": True, "reason": "not_advertising"}
 
