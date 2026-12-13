@@ -32,6 +32,8 @@ from .const import (
 )
 from .protocol import (
     HELLO_ACK_STATUS_OK,
+    N4HAB_BEACON_SERVICE_UUID,
+    N4HAB_BEACON_SHORT_UUID,
     NOTE_TO_PHONE_UUID,
     PHONE_TO_NOTE_UUID,
     TODO_SYNC_KEY,
@@ -40,6 +42,7 @@ from .protocol import (
     ClockSample,
     FragmentReassembler,
     Frame,
+    N4HabBeacon,
     ProtocolError,
     SyncCursor,
     SyncReply,
@@ -48,6 +51,7 @@ from .protocol import (
     WeatherSnapshot,
     build_durable_state_put_frame,
     build_hello_frame,
+    compute_hub_hmac,
     decode_frame,
     encode_fragments,
     encode_todo_snapshot,
@@ -55,6 +59,8 @@ from .protocol import (
     ha_condition_to_wmo,
     parse_durable_ack,
     parse_hello_ack,
+    parse_hub_psk,
+    parse_n4hab_beacon,
     sanitize_utf8_text,
 )
 
@@ -63,6 +69,22 @@ _LOGGER = logging.getLogger(__name__)
 
 def normalize_mac(mac: str) -> str:
     return mac.strip().upper()
+
+
+def extract_n4hab_beacon(service_info: Any) -> N4HabBeacon | None:
+    """Extract and parse a 10-byte N4-HAB v1 0xFC4E beacon from BLE service_info."""
+    service_data = getattr(service_info, "service_data", None)
+    if not isinstance(service_data, dict):
+        adv = getattr(service_info, "advertisement", None)
+        service_data = getattr(adv, "service_data", None)
+    if not isinstance(service_data, dict):
+        return None
+    for uuid_key, raw in service_data.items():
+        key_lower = str(uuid_key).strip().lower()
+        if key_lower in (N4HAB_BEACON_SERVICE_UUID, N4HAB_BEACON_SHORT_UUID):
+            if isinstance(raw, (bytes, bytearray, memoryview)):
+                return parse_n4hab_beacon(bytes(raw))
+    return None
 
 
 def parse_priority(raw: Any) -> int:
@@ -322,6 +344,25 @@ class DurableSyncState:
         if entry is not None and revision > entry["acked_revision"]:
             entry["acked_revision"] = revision
 
+    def reset_acked_revision(self, key: int) -> bool:
+        entry = self.keys.get(key)
+        if entry is not None and entry["acked_revision"] > 0:
+            entry["acked_revision"] = 0
+            return True
+        return False
+
+    def clock_sync_due(
+        self,
+        clock_sync_interval_s: int,
+        *,
+        now: int | None = None,
+    ) -> bool:
+        ts = int(now if now is not None else time.time())
+        return (
+            self.last_clock_sync_at == 0
+            or (ts - self.last_clock_sync_at) >= clock_sync_interval_s
+        )
+
     def sync_due(
         self,
         clock_sync_interval_s: int,
@@ -335,8 +376,7 @@ class DurableSyncState:
         if pending:
             desc = ",".join(f"0x{k:04x}@r{r}" for k, r, _ in pending)
             return True, f"pending({desc})"
-        ts = int(now if now is not None else time.time())
-        if self.last_clock_sync_at == 0 or (ts - self.last_clock_sync_at) >= clock_sync_interval_s:
+        if self.clock_sync_due(clock_sync_interval_s, now=now):
             return True, "clock_due"
         return False, "up_to_date"
 
@@ -349,6 +389,10 @@ async def run_gatt_sync_exchange(
     packet_capacity: int = 20,
     clock_sample: ClockSample | None = None,
     enrollment_proof: tuple[int, bytes] | None = None,
+    hub_hmac: bytes | None = None,
+    hub_psk: bytes | None = None,
+    note4_mac: str | None = None,
+    boot_nonce: int = 0,
     frame_timeout: float = GATT_FRAME_TIMEOUT_S,
 ) -> dict[str, Any]:
     """Run Hello -> HelloAck -> DurableStatePut* -> DurableAck* over GATT."""
@@ -363,12 +407,27 @@ async def run_gatt_sync_exchange(
 
     req_id = (int(time.time()) & 0x7FFFFFFF) or 1
     clock = clock_sample or build_local_clock_sample()
+    effective_hub_hmac = hub_hmac
+    if (
+        effective_hub_hmac is None
+        and hub_psk is not None
+        and note4_mac
+        and boot_nonce != 0
+    ):
+        effective_hub_hmac = compute_hub_hmac(
+            hub_psk,
+            note4_mac,
+            boot_nonce,
+            state.companion_id,
+            clock.unix_milliseconds,
+        )
     hello = build_hello_frame(
         request_id=req_id,
         companion_id=state.companion_id,
         cursors=state.build_cursors(),
         clock_sample=clock,
         enrollment_proof=enrollment_proof,
+        hub_hmac=effective_hub_hmac,
     )
     await send_frame(hello)
 
@@ -426,6 +485,7 @@ class Note4BleSyncManager:
         weather_place: str | None,
         clock_sync_interval: int = DEFAULT_CLOCK_SYNC_INTERVAL_S,
         weather_ttl: int = DEFAULT_WEATHER_TTL_S,
+        hub_psk: str | bytes | None = None,
     ) -> None:
         self.hass = hass
         self.entry_id = entry_id
@@ -435,6 +495,7 @@ class Note4BleSyncManager:
         self.weather_place = weather_place.strip() if weather_place else None
         self.clock_sync_interval = max(300, int(clock_sync_interval))
         self.weather_ttl = max(300, min(WEATHER_MAX_TTL_SECONDS, int(weather_ttl)))
+        self._hub_psk: bytes | None = parse_hub_psk(hub_psk)
 
         self._store: Any = None
         self.state = DurableSyncState()
@@ -447,6 +508,15 @@ class Note4BleSyncManager:
         self._next_allowed_attempt_mono: float = 0.0
         self._backoff_s: float = INITIAL_BACKOFF_S
 
+        # Latest N4-HAB v1 0xFC4E beacon state
+        self.last_beacon: N4HabBeacon | None = None
+        self.boot_nonce: int = 0
+        self.battery_pct: int | None = None
+        self.clock_invalid: bool | None = None
+        self.low_batt_recovery: bool | None = None
+        self.todo_rev_lo: int | None = None
+        self.weather_rev_lo: int | None = None
+
         # Diagnostic properties surfaced to sensor.note4_ble_status
         self.status: str = "initializing"
         self.last_error: str | None = None
@@ -455,6 +525,10 @@ class Note4BleSyncManager:
         self.last_rssi: int | None = None
         self.todo_item_count: int = 0
         self.last_sync_reason: str | None = None
+
+    @property
+    def hub_psk_configured(self) -> bool:
+        return self._hub_psk is not None
 
     def add_listener(self, callback: Callable[[], None]) -> Callable[[], None]:
         self._listeners.append(callback)
@@ -507,12 +581,13 @@ class Note4BleSyncManager:
         self.status = "idle_watching"
         self._notify_listeners()
         _LOGGER.info(
-            "Note4 BLE coordinator active for %s (todos=%s, weather=%s, companion_id=%s) "
-            "using passive HA Bluetooth callback",
+            "Note4 BLE coordinator active for %s (todos=%s, weather=%s, companion_id=%s, "
+            "hub_psk_configured=%s) using passive HA Bluetooth callback",
             self.mac,
             self.todo_entities,
             self.weather_entity,
             self.state.companion_id.hex(),
+            self.hub_psk_configured,
         )
 
     async def async_stop(self) -> None:
@@ -542,7 +617,11 @@ class Note4BleSyncManager:
         self._notify_listeners()
 
     def _on_entity_changed(self, _event: Any) -> None:
-        """Schedule a lightweight payload refresh when To-Do or Weather changes."""
+        """Thread-safe entity-change callback: hop to the HA event loop."""
+        self.hass.loop.call_soon_threadsafe(self._schedule_entity_change)
+
+    def _schedule_entity_change(self) -> None:
+        """Schedule a lightweight payload refresh on the HA event loop."""
         self.hass.async_create_task(self._handle_entity_change())
 
     async def _handle_entity_change(self) -> None:
@@ -551,10 +630,79 @@ class Note4BleSyncManager:
             _LOGGER.debug("Note4 payload updated from HA entity change; waiting for next advertisement")
             self._notify_listeners()
 
+    def _update_beacon_state(self, beacon: N4HabBeacon) -> None:
+        self.last_beacon = beacon
+        self.boot_nonce = beacon.boot_nonce
+        self.battery_pct = beacon.battery_pct
+        self.clock_invalid = beacon.clock_invalid
+        self.low_batt_recovery = beacon.low_batt_recovery
+        self.todo_rev_lo = beacon.todo_rev_lo
+        self.weather_rev_lo = beacon.weather_rev_lo
+
+    def _reconcile_beacon_resets(self, beacon: N4HabBeacon) -> None:
+        """Reset acked_revision=0 if Note4 reports rev_lo==0 (or rolled-back rev) after flash/reset."""
+        for key, beacon_rev_lo in (
+            (TODO_SYNC_KEY, beacon.todo_rev_lo),
+            (WEATHER_SYNC_KEY, beacon.weather_rev_lo),
+        ):
+            entry = self.state.keys.get(key)
+            if entry is None or entry["revision"] <= 0:
+                continue
+            local_rev = entry["revision"]
+            acked_rev = entry["acked_revision"]
+            if acked_rev <= 0:
+                continue
+            if (beacon_rev_lo == 0 and (acked_rev & 0xFF) != 0) or (
+                acked_rev >= local_rev and (local_rev & 0xFF) != beacon_rev_lo
+            ):
+                _LOGGER.info(
+                    "Note4 beacon reported rev_lo=%d for key 0x%04x while HA acked rev=%d; "
+                    "resetting acked_revision=0 for self-heal",
+                    beacon_rev_lo,
+                    key,
+                    acked_rev,
+                )
+                self.state.reset_acked_revision(key)
+
+    def should_connect_for_beacon(
+        self,
+        beacon: N4HabBeacon,
+        *,
+        now: int | None = None,
+    ) -> tuple[bool, str]:
+        """Smart Connect Decision (Zero-Connection Idle Optimization) for N4-HAB v1."""
+        if beacon.clock_invalid:
+            return True, "beacon_clock_invalid"
+        if beacon.low_batt_recovery:
+            return True, "beacon_low_batt_recovery"
+        todo_entry = self.state.keys.get(TODO_SYNC_KEY)
+        todo_rev = todo_entry["revision"] if todo_entry else 0
+        if todo_rev > 0 and (todo_rev & 0xFF) != beacon.todo_rev_lo:
+            return True, f"beacon_todo_rev({todo_rev & 0xFF}!={beacon.todo_rev_lo})"
+        weather_entry = self.state.keys.get(WEATHER_SYNC_KEY)
+        weather_rev = weather_entry["revision"] if weather_entry else 0
+        if weather_rev > 0 and (weather_rev & 0xFF) != beacon.weather_rev_lo:
+            return True, f"beacon_weather_rev({weather_rev & 0xFF}!={beacon.weather_rev_lo})"
+        if self.state.clock_sync_due(self.clock_sync_interval, now=now):
+            return True, "clock_due"
+        if self._enrollment_proof is not None:
+            return True, "enrollment"
+        return False, "beacon_up_to_date"
+
     def _on_bluetooth_advertisement(self, service_info: Any, _change: Any) -> None:
-        """Passive callback fired by habluetooth whenever Note4 advertises."""
+        """Thread-safe passive callback fired by habluetooth: hop to the HA event loop."""
+        self.hass.loop.call_soon_threadsafe(
+            self._handle_advertisement_on_loop, service_info
+        )
+
+    def _handle_advertisement_on_loop(self, service_info: Any) -> None:
+        """Handle a Note4 BLE advertisement on the HA event loop."""
         self.last_seen_at = datetime.now(timezone.utc)
         self.last_rssi = getattr(service_info, "rssi", None)
+        beacon = extract_n4hab_beacon(service_info)
+        if beacon is not None:
+            self._update_beacon_state(beacon)
+
         now_mono = time.monotonic()
         if now_mono < self._next_allowed_attempt_mono:
             self._notify_listeners()
@@ -562,6 +710,23 @@ class Note4BleSyncManager:
         if self._lock.locked() or (self._active_task and not self._active_task.done()):
             self._notify_listeners()
             return
+
+        if beacon is not None:
+            self._reconcile_beacon_resets(beacon)
+            should_connect, reason = self.should_connect_for_beacon(beacon)
+            if not should_connect:
+                self._notify_listeners()
+                return
+            urgent = beacon.clock_invalid or beacon.low_batt_recovery
+            self._active_task = self.hass.async_create_task(
+                self.async_sync(
+                    force=False,
+                    trigger_reason=f"adv:{reason}",
+                    connect_override=urgent,
+                )
+            )
+            return
+
         due, reason = self.state.sync_due(self.clock_sync_interval)
         if not due and self._enrollment_proof is None:
             self._notify_listeners()
@@ -613,7 +778,13 @@ class Note4BleSyncManager:
             await self._save_state()
         return any_changed
 
-    async def async_sync(self, *, force: bool = False, trigger_reason: str = "manual") -> dict[str, Any]:
+    async def async_sync(
+        self,
+        *,
+        force: bool = False,
+        trigger_reason: str = "manual",
+        connect_override: bool = False,
+    ) -> dict[str, Any]:
         """Connect to Note4 via HA's Bluetooth connection manager and push updates."""
         from bleak import BleakClient
         from bleak_retry_connector import establish_connection
@@ -621,12 +792,32 @@ class Note4BleSyncManager:
         from homeassistant.util import dt as dt_util
 
         async with self._lock:
+            last_info_fn = getattr(bluetooth, "async_last_service_info", None)
+            if callable(last_info_fn):
+                latest_info = last_info_fn(self.hass, self.mac, connectable=True)
+                if latest_info is not None:
+                    latest_beacon = extract_n4hab_beacon(latest_info)
+                    if latest_beacon is not None:
+                        self._update_beacon_state(latest_beacon)
+                        self._reconcile_beacon_resets(latest_beacon)
+
             await self.async_refresh_payloads(force=force)
             due, reason = self.state.sync_due(self.clock_sync_interval, force=force)
             if not due and self._enrollment_proof is None:
-                self.status = "up_to_date"
-                self._notify_listeners()
-                return {"skipped": True, "reason": reason}
+                if connect_override or self.clock_invalid or self.low_batt_recovery:
+                    reason = (
+                        "beacon_clock_invalid"
+                        if self.clock_invalid
+                        else (
+                            "beacon_low_batt_recovery"
+                            if self.low_batt_recovery
+                            else "beacon_override"
+                        )
+                    )
+                else:
+                    self.status = "up_to_date"
+                    self._notify_listeners()
+                    return {"skipped": True, "reason": reason}
 
             ble_device = bluetooth.async_ble_device_from_address(
                 self.hass, self.mac, connectable=True
@@ -670,13 +861,25 @@ class Note4BleSyncManager:
                     async def _write(pkt: bytes) -> None:
                         await client.write_gatt_char(PHONE_TO_NOTE_UUID, pkt, response=True)
 
+                    clock = build_local_clock_sample(dt_util.now())
+                    hub_hmac: bytes | None = None
+                    if self._hub_psk is not None and self.boot_nonce != 0:
+                        hub_hmac = compute_hub_hmac(
+                            self._hub_psk,
+                            self.mac,
+                            self.boot_nonce,
+                            self.state.companion_id,
+                            clock.unix_milliseconds,
+                        )
+
                     result = await run_gatt_sync_exchange(
                         write_packet=_write,
                         incoming_frames=incoming,
                         state=self.state,
                         packet_capacity=packet_capacity,
-                        clock_sample=build_local_clock_sample(dt_util.now()),
+                        clock_sample=clock,
                         enrollment_proof=self._enrollment_proof,
+                        hub_hmac=hub_hmac,
                     )
                 finally:
                     try:
@@ -686,6 +889,8 @@ class Note4BleSyncManager:
 
                 # Single-use enrollment proof consumed on success
                 self._enrollment_proof = None
+                self.clock_invalid = False
+                self.low_batt_recovery = False
                 self._backoff_s = INITIAL_BACKOFF_S
                 self._next_allowed_attempt_mono = time.monotonic() + MIN_SYNC_COOLDOWN_S
                 self.last_sync_at = datetime.now(timezone.utc)

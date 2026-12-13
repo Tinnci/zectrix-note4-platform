@@ -5,6 +5,9 @@
   "bluetooth": [
     {
       "service_uuid": "10c15e3f-15a9-0895-bb47-e24a678f299d"
+    },
+    {
+      "service_data_uuid": "0000fc4e-0000-1000-8000-00805f9b34fb"
     }
   ],
   "codeowners": ["@Tinnci"],
@@ -13,5 +16,5 @@
   "documentation": "https://github.com/Tinnci/zectrix-note4-platform",
   "iot_class": "local_push",
   "requirements": [],
-  "version": "1.0.0"
+  "version": "1.1.0"
 }

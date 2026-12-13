@@ -14,6 +14,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import IntEnum, IntFlag
+import hashlib
+import hmac
 import struct
 import unicodedata
 import zlib
@@ -50,9 +52,27 @@ HELLO_COMPANION_IDENTITY_TYPE = 2
 HELLO_ACK_STATUS_TYPE = 3
 HELLO_SYNC_CURSORS_TYPE = 4
 HELLO_CLOCK_SAMPLE_TYPE = 5
+HELLO_HUB_HMAC_TYPE = 6
 
 CLOCK_SAMPLE_VALUE_SIZE = 12
 HELLO_ACK_STATUS_VALUE_SIZE = 4
+
+# N4-HAB v1 (Note4 Home-Hub Auto-Discovery & Zero-Touch HMAC BLE Sync)
+HUB_PSK_SIZE = 32
+HUB_HMAC_TAG_SIZE = 32
+HELLO_HUB_HMAC_VALUE_SIZE = 36  # boot_nonce (uint32 LE) + 32-byte HMAC-SHA256 tag
+N4HAB_HMAC_DOMAIN = b"N4HAB1"
+
+N4HAB_BEACON_SERVICE_UUID = "0000fc4e-0000-1000-8000-00805f9b34fb"
+N4HAB_BEACON_SHORT_UUID = "fc4e"
+N4HAB_BEACON_VERSION = 1
+N4HAB_BEACON_SIZE = 10
+
+BEACON_FLAG_UNPAIRED = 1 << 0
+BEACON_FLAG_CLOCK_INVALID = 1 << 1
+BEACON_FLAG_EXTERNAL_POWER = 1 << 2
+BEACON_FLAG_LOW_BATT_RECOVERY = 1 << 3
+BEACON_FLAG_HUB_PSK_PROVISIONED = 1 << 4
 
 HELLO_ACK_STATUS_OK = 0
 HELLO_ACK_STATUS_REJECTED = 1
@@ -477,6 +497,149 @@ def encode_companion_identity(companion_id: bytes) -> bytes:
     return bytes(companion_id)
 
 
+# ---------------------------------------------------------------------------
+# N4-HAB v1 Beacon (0xFC4E) & Zero-Touch Hub HMAC-SHA256
+# ---------------------------------------------------------------------------
+_N4HAB_BEACON_STRUCT = struct.Struct("<BBBBBBI")  # 10 bytes exact
+
+
+@dataclass(frozen=True)
+class N4HabBeacon:
+    """Decoded 10-byte N4-HAB v1 0xFC4E service-data advertisement beacon."""
+
+    version: int
+    flags: int
+    battery_pct: int
+    todo_rev_lo: int
+    weather_rev_lo: int
+    reserved: int
+    boot_nonce: int
+
+    @property
+    def unpaired(self) -> bool:
+        return bool(self.flags & BEACON_FLAG_UNPAIRED)
+
+    @property
+    def clock_invalid(self) -> bool:
+        return bool(self.flags & BEACON_FLAG_CLOCK_INVALID)
+
+    @property
+    def external_power(self) -> bool:
+        return bool(self.flags & BEACON_FLAG_EXTERNAL_POWER)
+
+    @property
+    def low_batt_recovery(self) -> bool:
+        return bool(self.flags & BEACON_FLAG_LOW_BATT_RECOVERY)
+
+    @property
+    def hub_psk_provisioned(self) -> bool:
+        return bool(self.flags & BEACON_FLAG_HUB_PSK_PROVISIONED)
+
+
+def parse_n4hab_beacon(raw: bytes) -> N4HabBeacon | None:
+    """Decode a 10-byte N4-HAB v1 0xFC4E service-data payload, or None if invalid."""
+    if not isinstance(raw, (bytes, bytearray, memoryview)):
+        return None
+    if len(raw) != N4HAB_BEACON_SIZE:
+        return None
+    (
+        version,
+        flags,
+        battery_pct,
+        todo_rev_lo,
+        weather_rev_lo,
+        reserved,
+        boot_nonce,
+    ) = _N4HAB_BEACON_STRUCT.unpack_from(raw, 0)
+    if version != N4HAB_BEACON_VERSION:
+        return None
+    return N4HabBeacon(
+        version=version,
+        flags=flags,
+        battery_pct=battery_pct,
+        todo_rev_lo=todo_rev_lo,
+        weather_rev_lo=weather_rev_lo,
+        reserved=reserved,
+        boot_nonce=boot_nonce,
+    )
+
+
+def parse_hub_psk(raw: str | bytes | bytearray | None) -> bytes | None:
+    """Validate and decode an optional 32-byte (64-hex-char) Hub PSK without leaking it."""
+    if raw is None:
+        return None
+    if isinstance(raw, (bytes, bytearray)):
+        if len(raw) == 0:
+            return None
+        if len(raw) != HUB_PSK_SIZE:
+            raise ValueError(f"hub_psk must be {HUB_PSK_SIZE} bytes")
+        return bytes(raw)
+    if isinstance(raw, str):
+        cleaned = raw.strip()
+        if not cleaned:
+            return None
+        if len(cleaned) != HUB_PSK_SIZE * 2:
+            raise ValueError(
+                f"hub_psk must be {HUB_PSK_SIZE * 2} hexadecimal characters"
+            )
+        try:
+            decoded = bytes.fromhex(cleaned)
+        except ValueError:
+            raise ValueError(
+                f"hub_psk must be {HUB_PSK_SIZE * 2} hexadecimal characters"
+            ) from None
+        if len(decoded) != HUB_PSK_SIZE:
+            raise ValueError(f"hub_psk must be {HUB_PSK_SIZE} bytes")
+        return decoded
+    raise ValueError("hub_psk must be a 64-character hexadecimal string or 32 bytes")
+
+
+def compute_hub_hmac(
+    hub_psk: bytes,
+    note4_mac: str,
+    boot_nonce: int,
+    companion_id: bytes,
+    unix_milliseconds: int,
+) -> bytes:
+    """Compute the 36-byte N4-HAB v1 Hello Hub HMAC TLV value.
+
+    Returns ``struct.pack("<I", boot_nonce) + HMAC-SHA256(hub_psk, M)``, where
+    ``M`` (40 bytes exact) is:
+      - M[0..5]   = b"N4HAB1"
+      - M[6..11]  = canonical big-endian 6-byte Note4 BLE MAC
+      - M[12..15] = boot_nonce (uint32 LE)
+      - M[16..31] = companion_id (16 bytes)
+      - M[32..39] = unix_milliseconds (int64 LE)
+    """
+    if len(hub_psk) != HUB_PSK_SIZE:
+        raise ProtocolError(f"hub_psk must be {HUB_PSK_SIZE} bytes")
+    mac_hex = note4_mac.strip().replace(":", "").replace("-", "")
+    try:
+        mac_bytes = bytes.fromhex(mac_hex)
+    except ValueError as exc:
+        raise ProtocolError(f"invalid note4_mac: {note4_mac}") from exc
+    if len(mac_bytes) != 6:
+        raise ProtocolError(f"note4_mac must decode to 6 bytes: {note4_mac}")
+    if not (0 <= boot_nonce <= 0xFFFFFFFF):
+        raise ProtocolError(f"invalid boot_nonce: {boot_nonce}")
+    if len(companion_id) != 16:
+        raise ProtocolError(f"companion_id must be 16 bytes, got {len(companion_id)}")
+    if not (-(1 << 63) <= unix_milliseconds <= (1 << 63) - 1):
+        raise ProtocolError(f"unix_milliseconds out of int64 range: {unix_milliseconds}")
+
+    nonce_le = struct.pack("<I", boot_nonce)
+    message = (
+        N4HAB_HMAC_DOMAIN
+        + mac_bytes
+        + nonce_le
+        + bytes(companion_id)
+        + struct.pack("<q", unix_milliseconds)
+    )
+    assert len(message) == 40
+    tag = hmac.new(hub_psk, message, hashlib.sha256).digest()
+    return nonce_le + tag
+
+
 @dataclass(frozen=True)
 class SyncCursor:
     key: int
@@ -556,6 +719,7 @@ def build_hello_frame(
     cursors: list[SyncCursor],
     clock_sample: ClockSample | None = None,
     enrollment_proof: tuple[int, bytes] | None = None,
+    hub_hmac: bytes | None = None,
 ) -> bytes:
     """Build a Control::Hello frame (sequence=1, flags=0)."""
     if request_id == 0:
@@ -591,6 +755,18 @@ def build_hello_frame(
                 HELLO_CLOCK_SAMPLE_TYPE,
                 encode_clock_sample(clock_sample),
                 required=False,
+            )
+        )
+    if hub_hmac is not None:
+        if len(hub_hmac) != HELLO_HUB_HMAC_VALUE_SIZE:
+            raise ProtocolError(
+                f"hub_hmac must be {HELLO_HUB_HMAC_VALUE_SIZE} bytes, got {len(hub_hmac)}"
+            )
+        parts.append(
+            encode_tlv(
+                HELLO_HUB_HMAC_TYPE,
+                hub_hmac,
+                required=True,
             )
         )
     header = FrameHeader(

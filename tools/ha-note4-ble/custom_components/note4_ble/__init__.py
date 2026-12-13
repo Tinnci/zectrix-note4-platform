@@ -17,6 +17,7 @@ from .const import (
     ATTR_GENERATION,
     ATTR_TOKEN_HEX,
     CONF_CLOCK_SYNC_INTERVAL,
+    CONF_HUB_PSK,
     CONF_MAC,
     CONF_TODO_ENTITIES,
     CONF_WEATHER_ENTITY,
@@ -29,10 +30,24 @@ from .const import (
     SERVICE_ENROLL,
     SERVICE_SYNC_NOW,
 )
+from .protocol import parse_hub_psk
 from .sync_manager import Note4BleSyncManager
 
 _LOGGER = logging.getLogger(__name__)
 PLATFORMS: list[Platform] = [Platform.SENSOR]
+
+
+def _validate_hub_psk(value: Any) -> str:
+    """Validate optional 64-hex-char Hub PSK without logging or echoing its value."""
+    text = cv.string(value).strip()
+    if not text:
+        return ""
+    try:
+        psk = parse_hub_psk(text)
+    except ValueError as exc:
+        raise vol.Invalid(str(exc)) from None
+    return psk.hex() if psk is not None else ""
+
 
 CONFIG_SCHEMA = vol.Schema(
     {
@@ -50,6 +65,7 @@ CONFIG_SCHEMA = vol.Schema(
                 vol.Optional(
                     CONF_WEATHER_TTL, default=DEFAULT_WEATHER_TTL_S
                 ): vol.All(vol.Coerce(int), vol.Range(min=300, max=21600)),
+                vol.Optional(CONF_HUB_PSK): _validate_hub_psk,
             }
         )
     },
@@ -125,6 +141,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             CONF_CLOCK_SYNC_INTERVAL, DEFAULT_CLOCK_SYNC_INTERVAL_S
         ),
         weather_ttl=entry.data.get(CONF_WEATHER_TTL, DEFAULT_WEATHER_TTL_S),
+        hub_psk=entry.data.get(CONF_HUB_PSK),
     )
     hass.data[DOMAIN][entry.entry_id] = manager
     await manager.async_start()
