@@ -25,6 +25,7 @@ common=(
   "$root_dir/components/note4_platform/note4_platform.cc" \
   "$root_dir/components/note4_platform/note4_service_registry.cc" \
   "$root_dir/components/note4_platform/note4_display_calibration_store.cc" \
+  "$root_dir/components/note4_power/note4_power_telemetry.cc" \
   "$root_dir/components/note4_display/note4_display_model.cc" \
   "$root_dir/components/note4_display/note4_display_physics.cc" \
   "$root_dir/components/note4_epd/note4_epd_calibration.cc" \
