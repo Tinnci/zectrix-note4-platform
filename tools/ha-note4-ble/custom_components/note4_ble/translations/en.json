@@ -1,0 +1,24 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Note4 E-Ink BLE",
+        "description": "Configure Note4 E-Ink synchronization over Home Assistant Bluetooth (zero extra BLE scanning).",
+        "data": {
+          "mac": "Note4 BLE MAC address",
+          "todo_entities": "To-Do entities (comma-separated)",
+          "weather_entity": "Weather entity (optional)",
+          "weather_place": "Weather place label override (optional)",
+          "clock_sync_interval": "Clock sync interval (seconds)"
+        }
+      },
+      "bluetooth_confirm": {
+        "title": "Confirm Note4 E-Ink Device",
+        "description": "Set up Note4 ({mac}) using Home Assistant Bluetooth."
+      }
+    },
+    "abort": {
+      "already_configured": "This Note4 device is already configured."
+    }
+  }
+}

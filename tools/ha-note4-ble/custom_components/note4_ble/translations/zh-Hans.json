@@ -1,0 +1,24 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Note4 墨水屏蓝牙同步",
+        "description": "通过 Home Assistant 蓝牙共享通道同步时间、待办事项与天气（零额外扫描冲突）。",
+        "data": {
+          "mac": "Note4 蓝牙 MAC 地址",
+          "todo_entities": "待办事项实体（逗号分隔）",
+          "weather_entity": "天气实体（可选）",
+          "weather_place": "天气地点名称覆盖（可选）",
+          "clock_sync_interval": "时钟同步间隔（秒）"
+        }
+      },
+      "bluetooth_confirm": {
+        "title": "确认 Note4 墨水屏设备",
+        "description": "通过 Home Assistant 蓝牙配置 Note4 ({mac})。"
+      }
+    },
+    "abort": {
+      "already_configured": "该 Note4 设备已配置。"
+    }
+  }
+}
