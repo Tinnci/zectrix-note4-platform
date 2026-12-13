@@ -15,6 +15,7 @@
 #include <string>
 #include <vector>
 
+#include "note4_audio_service.h"
 #include "note4_display_calibration_store.h"
 #include "note4_display_service.h"
 #if CONFIG_NOTE4_ENABLE_USB_CLI
@@ -74,6 +75,7 @@ void AssertWithdrawn() {
 void AssertNoServices(const note4::Platform& platform) {
     const auto& registry = platform.Services();
     assert(!registry.Get<note4::display::DisplayService>());
+    assert(!registry.Get<note4::audio::AudioService>());
     assert(!registry.Get<note4::input::InputService>());
     assert(!registry.Get<note4::power::PowerService>());
     assert(!registry.Get<note4::time::TimeService>());
@@ -287,6 +289,17 @@ esp_err_t DisplayService::ReadInspection(DisplayInspection* result) const {
     return ESP_OK;
 }
 }
+namespace note4::audio {
+esp_err_t AudioService::Attach(Note4Board& board, AudioService** out_service) {
+    if (out_service == nullptr) return ESP_ERR_INVALID_ARG;
+    *out_service = new AudioService(board);
+    return ESP_OK;
+}
+AudioService::~AudioService() { AssertWithdrawn<AudioService>(); }
+void AudioService::StopAndJoin() {}
+bool AudioService::PlayChime(ChimeId, uint8_t) { return true; }
+bool AudioService::PlayAdpcm8k(std::unique_ptr<uint8_t[]>, std::size_t, uint8_t) { return true; }
+}
 #if CONFIG_NOTE4_ENABLE_CONNECTIVITY
 namespace note4::nfc {
 esp_err_t NfcService::Attach(Note4Nfc& nfc, NfcService** output) {
@@ -302,6 +315,9 @@ struct ConnectivityService::Impl {};
 void ConnectivityService::SetNfcService(nfc::NfcService*) {}
 void ConnectivityService::SetStorageService(storage::StorageService*) {}
 void ConnectivityService::SetBeaconStatus(bool, bool) {}
+void ConnectivityService::SetUiBeaconTelemetry(uint8_t, bool, bool, bool) {}
+void ConnectivityService::PulseButtonSyncBeacon(uint32_t) {}
+bool ConnectivityService::TakeAudioCommand(AudioCommand*) { return false; }
 ConnectivityResult ConnectivityService::SetHubPsk(const uint8_t[companion::kHubPskSize]) { return ConnectivityResult::kOk; }
 ConnectivityResult ConnectivityService::ClearHubPsk() { return ConnectivityResult::kOk; }
 bool ConnectivityService::HasHubPsk() const { return false; }
@@ -517,6 +533,7 @@ int main() {
         assert(platform.IsInitialized());
         assert(platform.Initialize() == ESP_OK);
         (void)platform.Display();
+        (void)platform.Audio();
         (void)platform.Input();
         (void)platform.Power();
         (void)platform.Time();
@@ -525,9 +542,10 @@ int main() {
         (void)platform.Connectivity();
         (void)platform.Update();
         const auto& registry = platform.Services();
-        assert(&registry == inspected_registry && registry.size() == 11 + CONFIG_NOTE4_ENABLE_USB_HOST);
+        assert(&registry == inspected_registry && registry.size() == 12 + CONFIG_NOTE4_ENABLE_USB_HOST);
         // These lookups compile in another translation unit than registration.
         assert(registry.Get<note4::display::DisplayService>() == &platform.Display());
+        assert(registry.Get<note4::audio::AudioService>() == &platform.Audio());
         assert(registry.Get<note4::input::InputService>() == &platform.Input());
         assert(registry.Get<note4::power::PowerService>() == &platform.Power());
         assert(registry.Get<note4::time::TimeService>() == &platform.Time());
