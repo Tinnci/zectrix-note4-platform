@@ -106,6 +106,13 @@ private:
     app::SleepCoverSnapshot ReadSleepCover();
     esp_err_t PresentSleepCover(const app::SleepCoverSnapshot& snapshot, app::SleepCoverStyle style,
                                bool preview = false, bool preference_saved = true);
+    uint8_t ActiveCarouselCard() const;
+    void SetActiveCarouselCard(uint8_t card);
+    void ShiftCarouselCard(int delta);
+    uint32_t DismissedAlertRevision() const;
+    void DismissAlert(uint32_t revision);
+    void ApplyAlertAutoFocus(bool active, bool should_auto_focus, uint32_t revision);
+    void PulseBeaconSync();
     app::ReadingOverview ReadReadingOverview();
     [[noreturn]] void PowerOff();
 #if CONFIG_NOTE4_ENABLE_CONNECTIVITY

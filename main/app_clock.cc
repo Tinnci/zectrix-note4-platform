@@ -2,6 +2,7 @@
 #include "terminal_internal.h"
 
 #include <cstdio>
+#include <cstring>
 
 #include "note4_clock_editor.h"
 #include "note4_first_party_app_controllers.h"
@@ -20,7 +21,7 @@ public:
 
     sdk::Status Enter(sdk::ApplicationContext& context) override {
         owner_->BindScenes(scenes_);
-        ReadTime();
+        ReadSnapshot();
         const auto started = scenes_.Start(kClock);
         if (!sdk::IsOk(started)) return started;
         dirty_ = false;
@@ -37,11 +38,11 @@ public:
         const auto previous_scene = scenes_.current();
         const bool retry = dirty_;
         const auto type = key == app::Navigation::Back ? app::SceneEvent::Type::Back
-                                                     : app::SceneEvent::Type::Input;
+                                                       : app::SceneEvent::Type::Input;
         if (!scenes_.Dispatch({type, event}) && type == app::SceneEvent::Type::Back)
             return owner_->RequestBack(context);
         if (dirty_) {
-            context.RequestRender({0, 24, 400, 276}, retry || scenes_.current() != previous_scene
+            context.RequestRender({0, 0, 400, 300}, retry || scenes_.current() != previous_scene
                 ? sdk::RenderIntent::Quality : sdk::RenderIntent::Fast);
             dirty_ = false;
         }
@@ -50,23 +51,19 @@ public:
     sdk::Status HandleIdle(sdk::ApplicationContext& context) override {
         if (dirty_) {
             dirty_ = false;
-            return context.RequestRender({0, 24, 400, 276}, sdk::RenderIntent::Quality)
+            return context.RequestRender({0, 0, 400, 300}, sdk::RenderIntent::Quality)
                 ? sdk::Status::Ok : sdk::Status::InternalError;
         }
         if (scenes_.current() != kClock || owner_->time_->MonotonicMicroseconds() < next_read_us_)
             return sdk::Status::Ok;
-        const app::ClockMinute previous{clock_.value.year, clock_.value.month, clock_.value.day,
-                                        clock_.value.hour, clock_.value.minute};
-        const auto previous_source = clock_.source;
+        const app::SleepCoverSnapshot previous = snapshot_;
         const auto previous_status = status_;
-        ReadTime();
-        const app::ClockMinute next{clock_.value.year, clock_.value.month, clock_.value.day,
-                                    clock_.value.hour, clock_.value.minute};
-        if (app::ClockDisplayChanged(previous, next) || previous_source != clock_.source ||
+        ReadSnapshot();
+        if (SnapshotChanged(previous, snapshot_) ||
             previous_status.rtc_persisted != status_.rtc_persisted ||
             previous_status.persistence_pending != status_.persistence_pending ||
             previous_status.utc_offset_known != status_.utc_offset_known) {
-            context.RequestRender({0, 24, 400, 276}, sdk::RenderIntent::Fast);
+            context.RequestRender({0, 0, 400, 300}, sdk::RenderIntent::Fast);
         }
         return sdk::Status::Ok;
     }
@@ -76,13 +73,8 @@ public:
         if (scenes_.current() == kEdit) {
             result = RenderEditor(quality);
         } else {
-            const char* source = clock_.source == time::ClockSource::Uptime ? Tr(Text::UptimeUnset) :
-                status_.persistence_pending ? Tr(Text::TimeSavePending) :
-                !status_.utc_offset_known ? (clock_.source == time::ClockSource::Rtc ?
-                    Tr(Text::SetUtcOffset) : Tr(Text::SetSystemClock)) :
-                status_.rtc_persisted ? Tr(Text::RtcSaved) : Tr(Text::SystemTime);
-            result = ToSdkStatus(owner_->ui_.ShowClock(clock_.value, quality, source,
-                clock_.source != time::ClockSource::Uptime));
+            snapshot_.sticker_mode = true;
+            result = ToSdkStatus(owner_->ui_.ShowStickerCarousel(snapshot_, quality));
         }
         dirty_ = !sdk::IsOk(result);
         return result;
@@ -93,7 +85,7 @@ private:
     static constexpr app::SceneId kClock = 0, kEdit = 1;
     static void EnterScene(void* context, app::SceneId scene) {
         auto& self = *static_cast<ClockApplication*>(context);
-        if (scene == kClock) self.ReadTime();
+        if (scene == kClock) self.ReadSnapshot();
         self.dirty_ = true;
     }
     static bool OnSceneEvent(void* context, const app::SceneEvent& event) {
@@ -101,13 +93,45 @@ private:
         if (event.type != app::SceneEvent::Type::Input) return false;
         const auto key = app::MapNavigation(event.input);
         if (self.scenes_.current() == kClock) {
-            if (key != app::Navigation::Confirm) return false;
-            self.editor_.Begin(self.owner_->time_->Now().value, self.owner_->time_->Status().utc_offset_seconds);
-            self.save_failed_ = false;
-            self.scenes_.Push(kEdit);
-        } else if (key == app::Navigation::Confirm) {
+            if (key == app::Navigation::Previous) {
+                self.owner_->ShiftCarouselCard(-1);
+                self.ReadSnapshot();
+                self.dirty_ = true;
+                return true;
+            }
+            if (key == app::Navigation::Next) {
+                self.owner_->ShiftCarouselCard(+1);
+                self.ReadSnapshot();
+                self.dirty_ = true;
+                return true;
+            }
+            if (key == app::Navigation::Confirm) {
+                if (self.snapshot_.carousel_card == 1 && self.snapshot_.has_alert) {
+                    self.owner_->DismissAlert(self.snapshot_.alert_revision);
+                    self.ReadSnapshot();
+                    self.dirty_ = true;
+                    return true;
+                }
+#if CONFIG_NOTE4_ENABLE_CONNECTIVITY
+                self.owner_->PulseBeaconSync();
+                self.ReadSnapshot();
+                self.dirty_ = true;
+                return true;
+#else
+                self.editor_.Begin(self.owner_->time_->Now().value,
+                                   self.owner_->time_->Status().utc_offset_seconds);
+                self.save_failed_ = false;
+                self.scenes_.Push(kEdit);
+                self.dirty_ = true;
+                return true;
+#endif
+            }
+            return false;
+        }
+        if (key == app::Navigation::Confirm) {
             if (self.editor_.field() == app::ClockEditor::Save) {
-                const auto saved = self.owner_->time_->SetLocalTime(self.editor_.value(), self.editor_.offset_seconds());
+                const auto saved = self.owner_->time_->SetLocalTime(
+                    self.editor_.value(), self.editor_.offset_seconds());
                 if (saved == ESP_OK) {
                     self.scenes_.Pop();
                 } else {
@@ -124,13 +148,45 @@ private:
         } else if (key == app::Navigation::Previous || key == app::Navigation::Next) {
             self.editor_.Adjust(key == app::Navigation::Previous ? 1 : -1);
             self.save_failed_ = false;
-        } else return false;
+        } else {
+            return false;
+        }
         self.dirty_ = true;
         return true;
     }
     static constexpr app::SceneHandler handlers_[] = {
         {EnterScene, OnSceneEvent, nullptr}, {EnterScene, OnSceneEvent, nullptr},
     };
+
+    static bool SnapshotChanged(const app::SleepCoverSnapshot& a, const app::SleepCoverSnapshot& b) {
+        const app::ClockMinute prev_min{a.clock.value.year, a.clock.value.month, a.clock.value.day,
+                                        a.clock.value.hour, a.clock.value.minute};
+        const app::ClockMinute next_min{b.clock.value.year, b.clock.value.month, b.clock.value.day,
+                                        b.clock.value.hour, b.clock.value.minute};
+        if (app::ClockDisplayChanged(prev_min, next_min)) return true;
+        if (a.clock.source != b.clock.source) return true;
+        if (a.carousel_card != b.carousel_card) return true;
+        if (a.power.battery_valid != b.power.battery_valid ||
+            a.power.battery_absent != b.power.battery_absent ||
+            a.power.battery_percent != b.power.battery_percent) return true;
+        if (a.has_alert != b.has_alert || a.alert_revision != b.alert_revision) return true;
+        if (a.has_weather != b.has_weather ||
+            a.weather_code != b.weather_code ||
+            a.weather_deci_celsius != b.weather_deci_celsius ||
+            std::strcmp(a.weather_line.data(), b.weather_line.data()) != 0) return true;
+        if (a.has_todo != b.has_todo ||
+            a.todo.item_count != b.todo.item_count ||
+            a.todo.updated_at != b.todo.updated_at ||
+            a.todo.has_more_items != b.todo.has_more_items) return true;
+        for (std::size_t i = 0; i < b.todo.item_count && i < b.todo.items.size(); ++i) {
+            if (a.todo.items[i].completed != b.todo.items[i].completed ||
+                a.todo.items[i].priority != b.todo.items[i].priority ||
+                std::strcmp(a.todo.items[i].text.data(), b.todo.items[i].text.data()) != 0) {
+                return true;
+            }
+        }
+        return false;
+    }
 
     sdk::Status RenderEditor(bool quality) {
         const auto& value = editor_.value();
@@ -152,8 +208,9 @@ private:
         return ToSdkStatus(owner_->ui_.ShowMenu(Tr(Text::SetClock), labels.data(), labels.size(), editor_.field(), footer, quality));
     }
 
-    void ReadTime() {
-        clock_ = owner_->time_->Now();
+    void ReadSnapshot() {
+        snapshot_ = owner_->ReadSleepCover();
+        snapshot_.sticker_mode = true;
         status_ = owner_->time_->Status();
         next_read_us_ = owner_->time_->MonotonicMicroseconds() + 1000000;
     }
@@ -161,7 +218,7 @@ private:
     TerminalApp* owner_;
     app::SceneManager scenes_;
     app::ClockEditor editor_;
-    time::ClockSnapshot clock_{};
+    app::SleepCoverSnapshot snapshot_{};
     time::ClockStatus status_{};
     bool dirty_ = false, save_failed_ = false;
     int64_t next_read_us_ = 0;

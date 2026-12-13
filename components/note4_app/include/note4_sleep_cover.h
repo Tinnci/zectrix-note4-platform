@@ -55,6 +55,29 @@ struct SleepCoverSnapshot {
         uint32_t expires_at = 0;
     } todo{};
     bool has_todo = false;
+    // Durable Weather/Storm Alert snapshot (mirrors note4::companion::AlertSnapshot
+    // without introducing a build dependency from note4_app on note4_companion).
+    static constexpr std::size_t kMaxAlertTitleBytes = 36;
+    static constexpr std::size_t kMaxAlertBodyBytes = 72;
+    struct Alert {
+        bool auto_focus = false;
+        uint8_t severity = 0;
+        uint8_t wmo_code = 0;
+        uint32_t issued_at = 0;
+        uint32_t expires_at = 0;
+        std::array<char, kMaxAlertTitleBytes + 1> title{};
+        std::array<char, kMaxAlertBodyBytes + 1> body{};
+    } alert{};
+    bool has_alert = false;
+    uint32_t alert_revision = 0;
+    // Structured weather fields for sticker icons and compact pill formatting.
+    bool has_weather = false;
+    uint8_t weather_code = 0;
+    int16_t weather_deci_celsius = 0;
+    std::array<char, 49> weather_place{};
+    static constexpr uint8_t kCarouselCardCount = 3;
+    uint8_t carousel_card = 0;  // 0 = Clock, 1 = Weather/Alert, 2 = To-Do & Shopping
+    bool sticker_mode = false;
     std::array<char, 24> sync_source{};
 };
 

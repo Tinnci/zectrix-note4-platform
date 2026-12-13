@@ -3144,6 +3144,100 @@ void TestOverlayGrayTextProtection() {
     assert(HasCommand(0x10));
 }
 
+void TestStickerCarouselComposition() {
+    using namespace note4::app;
+    Reset();
+    auto service = CreateService();
+    UiEngine ui(service.get());
+
+    SleepCoverSnapshot snap;
+    snap.clock = {{2026, 12, 13, 0, 14, 35, 0}, note4::time::ClockSource::System};
+    snap.power.battery_valid = true;
+    snap.power.battery_percent = 84;
+    snap.has_weather = true;
+    snap.weather_code = 80;
+    snap.weather_deci_celsius = 110;
+    std::strcpy(snap.weather_place.data(), ForLanguage("静安", "Jingan"));
+    std::strcpy(snap.weather_line.data(), ForLanguage("静安 11.0 C 阵雨", "Jingan 11.0 C Showers"));
+    snap.has_alert = true;
+    snap.alert_revision = 3;
+    snap.alert.auto_focus = true;
+    snap.alert.severity = 3;
+    snap.alert.wmo_code = 95;
+    snap.alert.issued_at = 1797169200U;
+    snap.alert.expires_at = 1797176400U;
+    std::strcpy(snap.alert.title.data(), ForLanguage("雷阵雨提醒 · 静安 11°C", "Storm Alert · Jingan 11°C"));
+    std::strcpy(snap.alert.body.data(), ForLanguage("出门请带伞\n睡前请关好门窗", "Bring an umbrella\nClose windows before bed"));
+    snap.has_todo = true;
+    snap.todo.item_count = 5;
+    snap.todo.has_more_items = true;
+    snap.todo.updated_at = 1797169200U;
+    std::strcpy(snap.todo.items[0].text.data(), ForLanguage("买牛奶", "Buy milk"));
+    snap.todo.items[0].priority = 2;
+    std::strcpy(snap.todo.items[1].text.data(), ForLanguage("鸡蛋和吐司", "Eggs and bread"));
+    snap.todo.items[1].completed = true;
+    std::strcpy(snap.todo.items[2].text.data(), ForLanguage("取快递", "Pick up parcel"));
+    std::strcpy(snap.todo.items[3].text.data(), ForLanguage("给电纸书充电", "Charge e-paper"));
+    std::strcpy(snap.todo.items[4].text.data(), ForLanguage("整理冰箱", "Organize fridge"));
+    snap.sticker_mode = true;
+
+    // Render all 3 cards in both Landscape and Portrait sleep covers; verify distinct frames
+    // and clean borderless white bottom corners (no black wake footer bar).
+    for (bool portrait : {false, true}) {
+        ui.SetSleepPortrait(portrait);
+        std::array<Frame, 3> cards{};
+        for (uint8_t card = 0; card < 3; ++card) {
+            snap.carousel_card = card;
+            assert(ui.ShowSleepCover(snap, SleepCoverStyle::Dashboard) == ESP_OK);
+            assert(ui.canvas().width() == 400 && ui.canvas().height() == 300);
+            std::memcpy(cards[card].data(), ui.canvas().data(), cards[card].size());
+            // Bottom-left corner stays calm white (no solid black PRESS DOWN TO WAKE bar).
+            if (portrait) {
+                // In portrait buffer (300x400 tightly packed), bottom-left pixel (4, 396) is white.
+                const std::size_t bit = 396U * 300U + 4U;
+                assert((cards[card][bit / 8] & (0x80U >> (bit & 7))) != 0);
+            } else {
+                assert(Bit(cards[card].data(), 50, 16, 290));
+            }
+            char name[48];
+            std::snprintf(name, sizeof(name), "sticker-%s-card-%u", portrait ? "portrait" : "landscape", card);
+            SavePreview(ui.canvas(), name, portrait);
+        }
+        assert(std::memcmp(cards[0].data(), cards[1].data(), cards[0].size()) != 0);
+        assert(std::memcmp(cards[1].data(), cards[2].data(), cards[1].size()) != 0);
+        assert(std::memcmp(cards[0].data(), cards[2].data(), cards[0].size()) != 0);
+    }
+
+    // Verify zero heap allocations during interactive ShowStickerCarousel switching (after initial setup).
+    assert(service->SetOrientation(DisplayOrientation::Portrait) == ESP_OK);
+    snap.carousel_card = 0;
+    assert(ui.ShowStickerCarousel(snap, true) == ESP_OK);
+    const auto live = allocations.size();
+    const auto allocated = heap_allocations, objects = nothrow_allocations;
+    for (uint8_t card = 0; card < 3; ++card) {
+        snap.carousel_card = card;
+        assert(ui.ShowStickerCarousel(snap, false) == ESP_OK);
+    }
+    // Card 1 fallback without alert (calm weather + no-weather) and Card 2 empty state.
+    snap.has_alert = false;
+    snap.carousel_card = 1;
+    assert(ui.ShowStickerCarousel(snap, false) == ESP_OK);
+    snap.has_weather = false;
+    snap.weather_line.fill('\0');
+    assert(ui.ShowStickerCarousel(snap, false) == ESP_OK);
+    snap.todo.item_count = 0;
+    snap.carousel_card = 2;
+    assert(ui.ShowStickerCarousel(snap, false) == ESP_OK);
+    // Card 0 unset clock placeholder.
+    snap.clock.source = note4::time::ClockSource::Uptime;
+    snap.carousel_card = 0;
+    assert(ui.ShowStickerCarousel(snap, false) == ESP_OK);
+    assert(allocations.size() == live && heap_allocations == allocated && nothrow_allocations == objects);
+
+    service.reset();
+    std::puts("PASS: 3-card Muji/Swiss sticker carousel composition, portrait/landscape, and zero-allocation checks.");
+}
+
 int main() {
     const char* language = std::getenv("NOTE4_UI_LANGUAGE");
     note4::i18n::SetLanguage(language && std::strcmp(language, "zh") == 0 ?
@@ -3181,6 +3275,7 @@ int main() {
     TestUtilitiesComposition();
     TestRecoveryComposition();
     TestSleepCoverComposition();
+    TestStickerCarouselComposition();
     TestPageShellHeaders();
     TestStableFocus();
     TestPageShellScrollbars();

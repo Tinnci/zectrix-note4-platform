@@ -20,7 +20,7 @@ SUITES = {
         "localization", "input-event", "layout", "wasm-admission",
     ),
     "connectivity": (
-        "companion-identity", "companion-protocol", "connectivity-policy", "connectivity-settings",
+        "alert-sync", "companion-identity", "companion-protocol", "connectivity-policy", "connectivity-settings",
         "enrollment-ndef", "hub-auth", "pairing-bootstrap", "radio-arbiter", "resource-client",
         "resource-gateway", "sync-engine", "wifi-backend", "wifi-http", "edge-display",
     ),
